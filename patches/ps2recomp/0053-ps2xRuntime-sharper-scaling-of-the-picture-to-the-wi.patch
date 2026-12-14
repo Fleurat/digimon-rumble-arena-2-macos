@@ -1,0 +1,162 @@
+From e083e807038115acbeb84f868eb4ce7b23cdd5e3 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:53:43 +0100
+Subject: [PATCH] ps2xRuntime: sharper scaling of the picture to the window
+
+DRA2_FILTER now has three values: sharp (the new default) reconstructs with
+Catmull-Rom and applies contrast-adaptive sharpening in the manner of AMD's
+CAS, smooth is the previous bilinear default, and pixel is nearest-neighbour,
+which "sharp" used to mean.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../include/runtime/ps2_host_display.h        | 12 +++-
+ ps2xRuntime/src/lib/ps2_host_display.cpp      | 68 ++++++++++++++++++-
+ ps2xRuntime/src/lib/ps2_runtime.cpp           | 11 ++-
+ 3 files changed, 82 insertions(+), 9 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/ps2_host_display.h b/ps2xRuntime/include/runtime/ps2_host_display.h
+index 2432a12..236f478 100644
+--- a/ps2xRuntime/include/runtime/ps2_host_display.h
++++ b/ps2xRuntime/include/runtime/ps2_host_display.h
+@@ -9,10 +9,14 @@
+ //   DRA2_ASPECT  auto | 4:3 | 16:10 | 16:9 | 21:9 | 32:9 | W:H
+ //                unset keeps square pixels (the previous behaviour)
+ //   DRA2_WINDOW  fullscreen | 720p | 1080p | 1440p | 4k | WIDTHxHEIGHT (pixels)
+-//   DRA2_FILTER  smooth (default) | sharp
++//   DRA2_FILTER  how the picture is scaled to the window:
++//                sharp (default) bicubic with contrast-adaptive sharpening,
++//                smooth bilinear, pixel nearest
+ //
+ // Keys: Cmd+F or F11 toggles full screen. Cmd+0 selects the automatic aspect,
+ // Cmd+1..5 select 4:3, 16:10, 16:9, 21:9 and 32:9.
++struct Texture; // raylib
++
+ namespace ps2display
+ {
+     // Host thread, right after the window is created.
+@@ -32,7 +36,13 @@ namespace ps2display
+     // or nullptr.
+     const char *notice();
+ 
++    // Whether the frame texture is sampled bilinearly (all filters but pixel).
+     bool smoothFiltering();
++
++    // Host thread, between BeginDrawing and EndDrawing: draws the top-left
++    // srcWidth x srcHeight pixels of the frame into the given rectangle.
++    void drawFrame(const Texture &frame, float srcWidth, float srcHeight,
++                   float x, float y, float width, float height);
+ }
+ 
+ #endif
+diff --git a/ps2xRuntime/src/lib/ps2_host_display.cpp b/ps2xRuntime/src/lib/ps2_host_display.cpp
+index 52ec445..305cf8d 100644
+--- a/ps2xRuntime/src/lib/ps2_host_display.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_display.cpp
+@@ -210,6 +210,54 @@ namespace
+         const char *value = std::getenv(name);
+         return value ? value : "";
+     }
++
++    // Catmull-Rom reconstruction (nine taps folded into bilinear fetches),
++    // then sharpening in the manner of AMD's contrast-adaptive sharpening:
++    // weaker where the contrast is already high, and never outside the range
++    // of the surrounding source pixels, so edges get no halos.
++    constexpr const char *kSharpUpscale = R"(#version 330
++in vec2 fragTexCoord;
++in vec4 fragColor;
++out vec4 finalColor;
++uniform sampler2D texture0;
++uniform vec4 colDiffuse;
++void main()
++{
++    vec2 size = vec2(textureSize(texture0, 0));
++    vec2 texel = 1.0 / size;
++    vec2 position = fragTexCoord * size;
++    vec2 center = floor(position - 0.5) + 0.5;
++    vec2 f = position - center;
++    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
++    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
++    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
++    vec2 w3 = f * f * (-0.5 + 0.5 * f);
++    vec2 w12 = w1 + w2;
++    vec2 p0 = (center - 1.0) * texel;
++    vec2 p12 = (center + w2 / w12) * texel;
++    vec2 p3 = (center + 2.0) * texel;
++    vec3 color =
++        (texture(texture0, vec2(p0.x, p0.y)).rgb * w0.x + texture(texture0, vec2(p12.x, p0.y)).rgb * w12.x +
++         texture(texture0, vec2(p3.x, p0.y)).rgb * w3.x) * w0.y +
++        (texture(texture0, vec2(p0.x, p12.y)).rgb * w0.x + texture(texture0, vec2(p12.x, p12.y)).rgb * w12.x +
++         texture(texture0, vec2(p3.x, p12.y)).rgb * w3.x) * w12.y +
++        (texture(texture0, vec2(p0.x, p3.y)).rgb * w0.x + texture(texture0, vec2(p12.x, p3.y)).rgb * w12.x +
++         texture(texture0, vec2(p3.x, p3.y)).rgb * w3.x) * w3.y;
++    vec3 north = texture(texture0, fragTexCoord - vec2(0.0, texel.y)).rgb;
++    vec3 south = texture(texture0, fragTexCoord + vec2(0.0, texel.y)).rgb;
++    vec3 west = texture(texture0, fragTexCoord - vec2(texel.x, 0.0)).rgb;
++    vec3 east = texture(texture0, fragTexCoord + vec2(texel.x, 0.0)).rgb;
++    vec3 lowest = min(min(north, south), min(west, east));
++    vec3 highest = max(max(north, south), max(west, east));
++    color = clamp(color, 0.0, 1.0);
++    lowest = min(lowest, color);
++    highest = max(highest, color);
++    vec3 amount = sqrt(clamp(min(lowest, 1.0 - highest) / max(highest, vec3(1.0 / 255.0)), 0.0, 1.0));
++    vec3 weight = amount * -0.17;
++    color = (color + (north + south + west + east) * weight) / (1.0 + 4.0 * weight);
++    finalColor = vec4(clamp(color, lowest, highest), 1.0) * colDiffuse * fragColor;
++}
++)";
+ }
+ 
+ namespace ps2display
+@@ -273,7 +321,25 @@ namespace ps2display
+ 
+     bool smoothFiltering()
+     {
+-        static const bool smooth = environment("DRA2_FILTER") != "sharp";
++        static const bool smooth = environment("DRA2_FILTER") != "pixel";
+         return smooth;
+     }
++
++    void drawFrame(const Texture &frame, float srcWidth, float srcHeight,
++                   float x, float y, float width, float height)
++    {
++        static const std::string filter = environment("DRA2_FILTER");
++        static const Shader sharp = (filter == "smooth" || filter == "pixel")
++                                        ? Shader{}
++                                        : LoadShaderFromMemory(nullptr, kSharpUpscale);
++        // Reconstruction only helps when enlarging; shrinking stays bilinear.
++        const bool enlarging = width > srcWidth || height > srcHeight;
++        const bool useShader = sharp.id != 0 && enlarging;
++        if (useShader)
++            BeginShaderMode(sharp);
++        DrawTexturePro(frame, Rectangle{0.0f, 0.0f, srcWidth, srcHeight},
++                       Rectangle{x, y, width, height}, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (useShader)
++            EndShaderMode();
++    }
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index a303477..80d54d8 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2534,13 +2534,10 @@ void PS2Runtime::run()
+                                  : srcWidth / srcHeight;
+         const float dstWidth = std::min(screenWidth, screenHeight * aspect);
+         const float dstHeight = dstWidth / aspect;
+-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+-        const Rectangle dstRect{
+-            (screenWidth - dstWidth) * 0.5f,
+-            (screenHeight - dstHeight) * 0.5f,
+-            dstWidth,
+-            dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        ps2display::drawFrame(frameTex, srcWidth, srcHeight,
++                              (screenWidth - dstWidth) * 0.5f,
++                              (screenHeight - dstHeight) * 0.5f,
++                              dstWidth, dstHeight);
+         if (const char *message = ps2display::notice())
+         {
+             const int size = std::max(20, GetScreenHeight() / 30);
+-- 
+2.54.0 (Apple Git-157)
+

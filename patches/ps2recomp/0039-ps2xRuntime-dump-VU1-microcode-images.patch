@@ -1,0 +1,22 @@
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index ddb01b0..dd1b5dd 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1801,6 +1801,17 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
+         codeHash = (codeHash ^ vuCode[i]) * 1099511628211ull;
+     activeMasksFor(this).codeHash = codeHash;
+ 
++    // DRA2_VU_DUMP_DIR=<dir> saves each distinct VU1 microcode image, named by the
++    // hash the native executor dispatches on (input for tools/vu1_transpile.py).
++    static const char *const dumpDir = std::getenv("DRA2_VU_DUMP_DIR");
++    if (dumpDir && m_unit == Unit::VU1)
++    {
++        char path[1024];
++        std::snprintf(path, sizeof(path), "%s/%016llx.bin", dumpDir, static_cast<unsigned long long>(codeHash));
++        if (!std::ifstream(path))
++            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(vuCode), codeSize);
++    }
++
+     m_cachedVuCode = vuCode;
+     m_cachedMemory = memory;
+     m_cachedCodeSize = codeSize;

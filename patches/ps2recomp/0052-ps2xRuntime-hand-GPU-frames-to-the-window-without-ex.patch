@@ -1,0 +1,73 @@
+From 82179d5aeac54daa3f1c01c0fa26c4c91bf63b07 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:53:43 +0100
+Subject: [PATCH] ps2xRuntime: hand GPU frames to the window without extra
+ copies
+
+A frame above native resolution is many megabytes. Latching allocated two new
+buffers for it and zero-filled one, and the upload zero-filled its scratch
+copy before overwriting it, all on every frame. The buffers are now kept and
+swapped.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/gs/gs_frontend.cpp | 20 +++++++++++++-------
+ ps2xRuntime/src/lib/ps2_runtime.cpp    |  3 ++-
+ 2 files changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index e99c95d..64d09a7 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -549,7 +549,10 @@ void GS::latchHostPresentationFrame()
+     // keeps the CPU path so references still describe the CPU VRAM.
+     if (m_gifSink && !gscapture::enabled())
+     {
+-        std::vector<uint8_t> gpuPixels;
++        // Frames above native resolution are many megabytes, so the buffers
++        // are kept between calls and swapped instead of allocated and copied.
++        static thread_local std::vector<uint8_t> gpuPixels;
++        static thread_local std::vector<uint8_t> framed;
+         uint32_t gpuWidth = 0, gpuHeight = 0;
+         // The sink may render above native resolution. Rows are stored with a
+         // stride of at least kHostFrameWidth, as CPU frames are.
+@@ -558,13 +561,16 @@ void GS::latchHostPresentationFrame()
+             gpuPixels.size() >= static_cast<size_t>(gpuWidth) * gpuHeight * 4u)
+         {
+             const uint32_t stride = std::max(gpuWidth, kHostFrameWidth);
+-            std::vector<uint8_t> framed(static_cast<size_t>(stride) * gpuHeight * 4u, 0u);
+-            for (uint32_t y = 0; y < gpuHeight; ++y)
+-                std::memcpy(framed.data() + static_cast<size_t>(y) * stride * 4u,
+-                            gpuPixels.data() + static_cast<size_t>(y) * gpuWidth * 4u,
+-                            static_cast<size_t>(gpuWidth) * 4u);
++            if (stride != gpuWidth)
++            {
++                framed.assign(static_cast<size_t>(stride) * gpuHeight * 4u, 0u);
++                for (uint32_t y = 0; y < gpuHeight; ++y)
++                    std::memcpy(framed.data() + static_cast<size_t>(y) * stride * 4u,
++                                gpuPixels.data() + static_cast<size_t>(y) * gpuWidth * 4u,
++                                static_cast<size_t>(gpuWidth) * 4u);
++            }
+             std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+-            m_hostPresentationFrame = std::move(framed);
++            m_hostPresentationFrame.swap(stride != gpuWidth ? framed : gpuPixels);
+             m_hostPresentationWidth = gpuWidth;
+             m_hostPresentationHeight = gpuHeight;
+             m_hostPresentationDisplayFbp = 0;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 6b73be9..a303477 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -421,7 +421,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+         return;
+     }
+ 
+-    s_scratch.clear();
++    // s_scratch keeps its size between frames: clearing it first would make
++    // the copy below zero-fill it again, every frame.
+     uint32_t width = 0u;
+     uint32_t height = 0u;
+     uint32_t displayFbp = 0u;
+-- 
+2.54.0 (Apple Git-157)
+

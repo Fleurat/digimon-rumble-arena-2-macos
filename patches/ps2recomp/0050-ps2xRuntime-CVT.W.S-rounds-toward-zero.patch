@@ -1,0 +1,70 @@
+From e8910ff51856c7b2dbb14b4017c667d2b2cdba30 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:44:35 +0100
+Subject: [PATCH] ps2xRuntime: CVT.W.S rounds toward zero
+
+The EE always truncates CVT.W.S and saturates what does not fit. The macro
+rounded to the nearest number.
+
+https://github.com/PCSX2/pcsx2/blob/master/pcsx2/FPU.cpp
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/ps2_runtime_macros.h   | 11 ++++++++++-
+ ps2xTest/src/ps2_float_semantics_tests.cpp | 11 +++++++++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
+index ad78ea0..06ec5d2 100644
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -859,6 +859,15 @@ inline float ps2_fmin(float a, float b)
+     return ((x < y) != bothNegative) ? a : b;
+ }
+ 
++// CVT.W.S always rounds toward zero on the EE, and what does not fit saturates.
++inline int32_t ps2_ftoi(float x)
++{
++    const uint32_t bits = std::bit_cast<uint32_t>(x);
++    if ((bits & PS2_FLOAT_EXP_MASK) <= 0x4E800000u) // below 2^31
++        return static_cast<int32_t>(x);
++    return (bits & PS2_FLOAT_SIGN_MASK) ? INT32_MIN : INT32_MAX;
++}
++
+ // FPU (COP1) operations
+ #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
+ #define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b))
+@@ -882,7 +891,7 @@ inline float ps2_fmin(float a, float b)
+ #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
+ #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+ #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
+-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
++#define FPU_CVT_W_S(a) ps2_ftoi((float)(a))
+ #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+ // There are no NaNs on the EE, so nothing is ever unordered.
+ #define FPU_C_F_S(a, b) (0)
+diff --git a/ps2xTest/src/ps2_float_semantics_tests.cpp b/ps2xTest/src/ps2_float_semantics_tests.cpp
+index 25093cc..d7f0dad 100644
+--- a/ps2xTest/src/ps2_float_semantics_tests.cpp
++++ b/ps2xTest/src/ps2_float_semantics_tests.cpp
+@@ -251,6 +251,17 @@ void register_ps2_float_semantics_tests()
+                      "MIN.S should use the PS2 ordering but got: " + min);
+         });
+ 
++        tc.Run("CVT.W.S rounds toward zero and saturates", [](TestCase &t)
++        {
++            t.Equals(FPU_CVT_W_S(2.7f), 2, "2.7 should truncate to 2");
++            t.Equals(FPU_CVT_W_S(-2.7f), -2, "-2.7 should truncate to -2");
++            t.Equals(FPU_CVT_W_S(0.5f), 0, "0.5 should truncate to 0");
++            t.Equals(FPU_CVT_W_S(floatOf(0x4EFFFFFFu)), 2147483520, "the largest value below 2^31 should convert");
++            t.Equals(FPU_CVT_W_S(floatOf(0x4F000000u)), INT32_MAX, "2^31 should saturate");
++            t.Equals(FPU_CVT_W_S(floatOf(kPlusMax)), INT32_MAX, "+max should saturate");
++            t.Equals(FPU_CVT_W_S(floatOf(kMinusMax)), INT32_MIN, "-max should saturate");
++        });
++
+         tc.Run("DIV.S and RSQRT.S translate to the PS2 semantics helpers", [](TestCase &t)
+         {
+             CodeGenerator gen({}, {});
+-- 
+2.54.0 (Apple Git-157)
+

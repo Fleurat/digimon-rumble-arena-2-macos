@@ -1,0 +1,178 @@
+From 04da181dd5672352af707629ee86296a962ddf1a Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:44:34 +0100
+Subject: [PATCH] ps2xRuntime: compare floats and take MAX.S/MIN.S as the EE
+ does
+
+The EE has no NaN or infinity: exponent 255 is an ordinary, very large number,
+and what overflows saturates to 0x7FFFFFFF. The arithmetic already did that,
+but compares, MAX.S and MIN.S still used the host's rules, where that value is
+a NaN and every comparison with it is false.
+
+Digimon Rumble Arena 2 gives sounds that should always be heard a hearing
+distance of FLT_MAX. Its square saturates, so "distance squared < limit
+squared" failed and most sound effects never played.
+
+Compare by sign and magnitude (exponent 0 is zero), nothing is unordered, and
+the translator emits FPU_MAX_S/FPU_MIN_S (translate the game again for those).
+
+https://israpps.github.io/ps2tek/PS2/EE/COP1Timers.html
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRecomp/src/lib/fpu_translator.cpp      |  4 +-
+ ps2xRuntime/include/ps2_runtime_macros.h   | 58 ++++++++++++++++------
+ ps2xTest/src/ps2_float_semantics_tests.cpp | 41 +++++++++++++++
+ 3 files changed, 87 insertions(+), 16 deletions(-)
+
+diff --git a/ps2xRecomp/src/lib/fpu_translator.cpp b/ps2xRecomp/src/lib/fpu_translator.cpp
+index 8c19596..87793b5 100644
+--- a/ps2xRecomp/src/lib/fpu_translator.cpp
++++ b/ps2xRecomp/src/lib/fpu_translator.cpp
+@@ -95,9 +95,9 @@ namespace ps2recomp
+             case COP1_S_MSUBA:
+                 return fmt::format("FPU_SET_ACC(ctx, FPU_SUB_S(ctx->f_acc, FPU_MUL_S(ctx->f[{}], ctx->f[{}])));", fs, ft);
+             case COP1_S_MAX:
+-                return fmt::format("ctx->f[{}] = std::max(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
++                return fmt::format("ctx->f[{}] = FPU_MAX_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
+             case COP1_S_MIN:
+-                return fmt::format("ctx->f[{}] = std::min(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
++                return fmt::format("ctx->f[{}] = FPU_MIN_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);
+             case COP1_S_C_F:
+                 return fmt::format("ctx->fcr31 &= ~0x800000;");
+             case COP1_S_C_UN:
+diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
+index 0485d50..ad78ea0 100644
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -832,8 +832,37 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
+ #define PS2_PMFHL_LH(hi, lo) _mm_shuffle_epi32(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0))
+ #define PS2_PMFHL_SH(hi, lo) _mm_shufflehi_epi16(_mm_shufflelo_epi16(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))
+ 
++// The EE orders floats as sign and magnitude: exponent 255 is just a very large
++// number and exponent 0 is zero. The host would call 0x7FFFFFFF, which overflow
++// and x/0 produce above, a NaN and answer every comparison with false.
++inline int32_t ps2_forder(float x)
++{
++    const uint32_t bits = std::bit_cast<uint32_t>(x);
++    if ((bits & PS2_FLOAT_EXP_MASK) == 0u)
++        return 0;
++    const int32_t magnitude = static_cast<int32_t>(bits & 0x7FFFFFFFu);
++    return (bits & PS2_FLOAT_SIGN_MASK) ? -magnitude : magnitude;
++}
++
++// MAX.S and MIN.S compare the raw patterns, so -0 is below +0.
++inline float ps2_fmax(float a, float b)
++{
++    const int32_t x = std::bit_cast<int32_t>(a), y = std::bit_cast<int32_t>(b);
++    const bool bothNegative = (x & y) < 0;
++    return ((x > y) != bothNegative) ? a : b;
++}
++
++inline float ps2_fmin(float a, float b)
++{
++    const int32_t x = std::bit_cast<int32_t>(a), y = std::bit_cast<int32_t>(b);
++    const bool bothNegative = (x & y) < 0;
++    return ((x < y) != bothNegative) ? a : b;
++}
++
+ // FPU (COP1) operations
+ #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
++#define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b))
++#define FPU_MIN_S(a, b) ps2_fmin((float)(a), (float)(b))
+ #define FPU_ADD_S(a, b) ps2_fadd((float)(a), (float)(b))
+ #define FPU_SUB_S(a, b) ps2_fsub((float)(a), (float)(b))
+ #define FPU_MUL_S(a, b) ps2_fmul((float)(a), (float)(b))
+@@ -855,22 +884,23 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
+ #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
+ #define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+ #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
++// There are no NaNs on the EE, so nothing is ever unordered.
+ #define FPU_C_F_S(a, b) (0)
+-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
+-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
+-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
+-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
+-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
++#define FPU_C_UN_S(a, b) (0)
++#define FPU_C_EQ_S(a, b) (ps2_forder((float)(a)) == ps2_forder((float)(b)))
++#define FPU_C_UEQ_S(a, b) FPU_C_EQ_S(a, b)
++#define FPU_C_OLT_S(a, b) (ps2_forder((float)(a)) < ps2_forder((float)(b)))
++#define FPU_C_ULT_S(a, b) FPU_C_OLT_S(a, b)
++#define FPU_C_OLE_S(a, b) (ps2_forder((float)(a)) <= ps2_forder((float)(b)))
++#define FPU_C_ULE_S(a, b) FPU_C_OLE_S(a, b)
+ #define FPU_C_SF_S(a, b) (0)
+-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
+-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
+-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
+-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
+-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
++#define FPU_C_NGLE_S(a, b) (0)
++#define FPU_C_SEQ_S(a, b) FPU_C_EQ_S(a, b)
++#define FPU_C_NGL_S(a, b) FPU_C_EQ_S(a, b)
++#define FPU_C_LT_S(a, b) FPU_C_OLT_S(a, b)
++#define FPU_C_NGE_S(a, b) FPU_C_OLT_S(a, b)
++#define FPU_C_LE_S(a, b) FPU_C_OLE_S(a, b)
++#define FPU_C_NGT_S(a, b) FPU_C_OLE_S(a, b)
+ 
+ // QFSRV: Quadword Funnel Shift Right Variable
+ // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.
+diff --git a/ps2xTest/src/ps2_float_semantics_tests.cpp b/ps2xTest/src/ps2_float_semantics_tests.cpp
+index 2866d2b..25093cc 100644
+--- a/ps2xTest/src/ps2_float_semantics_tests.cpp
++++ b/ps2xTest/src/ps2_float_semantics_tests.cpp
+@@ -210,6 +210,47 @@ void register_ps2_float_semantics_tests()
+             t.Equals(laneBits(flushed, 3), bitsOf(0.5f), "lane 3: 1 * 0.5 should be 0.5");
+         });
+ 
++        tc.Run("compares treat exponent 255 as a number and exponent 0 as zero", [](TestCase &t)
++        {
++            const float maxf = floatOf(kPlusMax);
++            const float minf = floatOf(kMinusMax);
++            // A game's "no limit" distance: FLT_MAX squared saturates to +max.
++            const float limit = FPU_MUL_S(floatOf(0x7F7FFFFFu), floatOf(0x7F7FFFFFu));
++            t.Equals(bitsOf(limit), kPlusMax, "FLT_MAX squared should saturate to +max");
++            t.IsTrue(FPU_C_OLT_S(400.0f, limit), "any distance should be below +max");
++            t.IsTrue(!FPU_C_OLT_S(limit, 400.0f), "+max should not be below an ordinary number");
++            t.IsTrue(FPU_C_LT_S(floatOf(0x7F7FFFFFu), floatOf(kTwoPow128)), "FLT_MAX should be below 2^128");
++            t.IsTrue(FPU_C_OLE_S(maxf, maxf) && FPU_C_EQ_S(maxf, maxf), "+max should equal itself");
++            t.IsTrue(FPU_C_OLT_S(minf, -400.0f), "-max should be below any ordinary number");
++            t.IsTrue(FPU_C_EQ_S(0.0f, -0.0f), "+0 should equal -0");
++            t.IsTrue(FPU_C_EQ_S(floatOf(0x00000001u), 0.0f), "exponent 0 should compare as zero");
++            t.IsTrue(FPU_C_OLT_S(-2.0f, -1.0f) && FPU_C_OLT_S(-1.0f, 1.0f), "ordinary ordering should be unchanged");
++            t.IsTrue(!FPU_C_UN_S(maxf, maxf), "nothing is unordered");
++        });
++
++        tc.Run("MAX.S and MIN.S order the raw patterns", [](TestCase &t)
++        {
++            const float maxf = floatOf(kPlusMax);
++            const float minf = floatOf(kMinusMax);
++            t.Equals(bitsOf(FPU_MIN_S(maxf, 100.0f)), bitsOf(100.0f), "min(+max, 100) should be 100");
++            t.Equals(bitsOf(FPU_MIN_S(100.0f, maxf)), bitsOf(100.0f), "min(100, +max) should be 100");
++            t.Equals(bitsOf(FPU_MAX_S(maxf, 100.0f)), kPlusMax, "max(+max, 100) should be +max");
++            t.Equals(bitsOf(FPU_MAX_S(minf, -100.0f)), bitsOf(-100.0f), "max(-max, -100) should be -100");
++            t.Equals(bitsOf(FPU_MIN_S(-100.0f, minf)), kMinusMax, "min(-100, -max) should be -max");
++            t.Equals(bitsOf(FPU_MAX_S(-0.0f, 0.0f)), 0x00000000u, "max(-0, +0) should be +0");
++            t.Equals(bitsOf(FPU_MIN_S(0.0f, -0.0f)), 0x80000000u, "min(+0, -0) should be -0");
++            t.Equals(bitsOf(FPU_MAX_S(-2.0f, -1.0f)), bitsOf(-1.0f), "max(-2, -1) should be -1");
++            t.Equals(bitsOf(FPU_MIN_S(1.0f, 2.0f)), bitsOf(1.0f), "min(1, 2) should be 1");
++
++            CodeGenerator gen({}, {});
++            const std::string max = gen.translateInstruction(makeCop1S(COP1_S_MAX, 2, 3, 4));
++            t.IsTrue(max.find("ctx->f[2] = FPU_MAX_S(ctx->f[3], ctx->f[4])") != std::string::npos,
++                     "MAX.S should use the PS2 ordering but got: " + max);
++            const std::string min = gen.translateInstruction(makeCop1S(COP1_S_MIN, 2, 3, 4));
++            t.IsTrue(min.find("ctx->f[2] = FPU_MIN_S(ctx->f[3], ctx->f[4])") != std::string::npos,
++                     "MIN.S should use the PS2 ordering but got: " + min);
++        });
++
+         tc.Run("DIV.S and RSQRT.S translate to the PS2 semantics helpers", [](TestCase &t)
+         {
+             CodeGenerator gen({}, {});
+-- 
+2.54.0 (Apple Git-157)
+

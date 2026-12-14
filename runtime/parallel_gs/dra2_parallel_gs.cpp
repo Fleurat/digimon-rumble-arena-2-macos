@@ -6,22 +6,47 @@
 //  - escrita direta e clear HLE: rotina CPU sobre VRAM mapeada após flush.
 // Sinais SIGNAL/FINISH seguem gerados pelo frontend CPU; o sink não os duplica.
 #include "dra2_parallel_gs.h"
+#include "dra2_hd_textures.h"
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/ps2_host_display.h"
 #include "runtime/ps2_memory.h"
 #include "context.hpp"
 #include "device.hpp"
 #include "gs_interface.hpp"
 #include "thread_id.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 
 namespace
 {
 constexpr uint32_t kVram = 4 * 1024 * 1024;
+
+// DRA2_RESOLUTION: 1x (nativo, 640x448), 2x (1280x896) ou 4x (2560x1792).
+// O 2x desenha com 4x SSAA e o 4x com 16x SSAA; o scanout sai das amostras.
+// O 4x depende de patches/parallel_gs/0002 e é experimental: num M1 Max a GPU
+// não dá conta nas partidas (~40 quadros por segundo em vez de 60).
+// DRA2_TEXTURES (2x e 4x): "original" mantém os mipmaps do jogo.
+// DRA2_HD_TEXTURES (2x e 4x): pasta do pacote de texturas HD; "off" desliga.
+int resolutionScale()
+{
+    static const int scale = [] {
+        const char *value = std::getenv("DRA2_RESOLUTION");
+        const std::string_view v(value ? value : "");
+        if (v.empty() || v == "1" || v == "1x" || v == "native")
+            return 1;
+        if (v == "4" || v == "4x" || v == "4k")
+            return 4;
+        return 2;
+    }();
+    return scale;
+}
 
 unsigned bitsPerPixel(unsigned psm)
 {
@@ -35,6 +60,40 @@ unsigned bitsPerPixel(unsigned psm)
     default: return 0;
     }
 }
+
+// A pausa escurece o jogo com um plano 3D na frente da câmera
+// (menus\pause\fx_pause_window, textura backdrop_dark, 32x32) que só cobre a
+// tela até cerca de 1,6 vez a largura do 4:3; em 21:9 e 32:9 sobrava uma faixa
+// clara de cada lado. Aqui esse desenho é esticado até as bordas.
+class PauseBackdrop final : public ParallelGS::PrimitiveHook
+{
+public:
+    void adjust_triangle(const ParallelGS::PRIMBits &prim, const ParallelGS::TEX0Bits &tex0,
+                         const ParallelGS::ALPHABits &alpha, const ParallelGS::VertexAttribute (&attr)[3],
+                         ParallelGS::VertexPosition (&pos)[3]) override
+    {
+        // Em 4:3 o plano tem 1030 px de largura para uma tela de 640; a sobra de
+        // 2 px evita uma fresta por arredondamento.
+        const float stretch = ps2display::widescreenFactor() * (322.0f / 515.0f);
+        if (stretch <= 1.0f || !prim.TME || !prim.ABE || tex0.PSM != 0x13 || tex0.TW != 5 || tex0.TH != 5 ||
+            alpha.A != 0 || alpha.B != 1 || alpha.C != 0 || alpha.D != 1)
+            return;
+        // Cor neutra com pouca opacidade, de cima a baixo da tela.
+        int top = pos[0].pos.y, bottom = pos[0].pos.y;
+        for (unsigned i = 0; i < 3; i++)
+        {
+            if ((attr[i].rgba & 0xffffffu) != 0x808080u || (attr[i].rgba >> 24) > 0x40u)
+                return;
+            top = std::min(top, pos[i].pos.y);
+            bottom = std::max(bottom, pos[i].pos.y);
+        }
+        if (top > 16 || bottom < 447 * 16)
+            return;
+        constexpr int kCenter = 320 * 16;
+        for (auto &vertex : pos)
+            vertex.pos.x = kCenter + int(std::lround(float(vertex.pos.x - kCenter) * stretch));
+    }
+};
 
 class ShadowSink final : public GSGifSink
 {
@@ -67,15 +126,46 @@ public:
         m_device.set_context(m_context);
         m_device.init_frame_contexts(8);
         ParallelGS::GSOptions opts{};
+        if (resolutionScale() > 1)
+        {
+            opts.super_sampling = resolutionScale() > 2 ? ParallelGS::SuperSampling::X16
+                                                        : ParallelGS::SuperSampling::X4;
+            // O jogo copia o quadro com texturas antes de mostrar; sem isto as
+            // cópias voltam à resolução nativa.
+            opts.super_sampled_textures = true;
+        }
         if (!m_gpu.init(&m_device, opts))
         {
             std::fprintf(stderr, "[dra2-gs] paraLLEl-GS sem requisitos; sink desligado\n");
             m_failed = true;
             return false;
         }
+        m_gpu.set_primitive_hook(&m_backdrop);
+        if (resolutionScale() > 1)
+        {
+            ParallelGS::Hacks hacks{};
+            // O jogo desenha o quadro em 32 bits e o copia, com dithering, para
+            // o buffer de tela. Mostrar o original em vez da cópia tira o
+            // pontilhado e as faixas de cor (ver patches/parallel_gs/0003).
+            hacks.backbuffer_promotion = true;
+            // Os mipmaps do jogo são escolhidos para 640x448; sem eles as
+            // texturas aparecem em todo o detalhe que têm.
+            const char *textures = std::getenv("DRA2_TEXTURES");
+            hacks.disable_mipmaps = !textures || std::strcmp(textures, "original");
+            m_gpu.set_hacks(hacks);
+        }
         const uint8_t *vram = m_runtime.memory().getGSVRAM();
         std::memcpy(m_gpu.map_vram_write(0, kVram), vram, kVram);
         m_gpu.end_vram_write(0, kVram);
+        // DRA2_HD_TEXTURES: pasta de um pacote de texturas no formato do PCSX2.
+        // Só em 2x e 4x: em 1x as texturas HD, sem mipmaps, ficariam serrilhadas.
+        const char *pack = std::getenv("DRA2_HD_TEXTURES");
+        if (resolutionScale() > 1 && pack && *pack && std::strcmp(pack, "off") && std::strcmp(pack, "0") &&
+            (m_textures = Dra2HdTextures::open(m_device, pack)))
+        {
+            std::memcpy(m_textures->vram(), vram, kVram);
+            m_gpu.set_texture_replacer(m_textures.get());
+        }
         resetGpu();
         m_ready = true;
         std::fprintf(stderr, "[dra2-gs] sink paraLLEl-GS (shadow) ativo\n");
@@ -103,6 +193,12 @@ public:
         fallback.init(mapped, kVram, &priv);
         fallback.uploadImageNative(regs[0], regs[1], regs[2], regs[3], data, size);
         m_gpu.end_vram_write(0, kVram);
+        if (m_textures)
+        {
+            GS shadow;
+            shadow.init(m_textures->vram(), kVram, &priv);
+            shadow.uploadImageNative(regs[0], regs[1], regs[2], regs[3], data, size);
+        }
         m_stats.nativeFallbacks++;
     }
 
@@ -359,6 +455,11 @@ public:
         writer.Initialize(mapped, kVram);
         writer.WriteVram(psm, base, bw, x, y, value);
         m_gpu.end_vram_write(0, kVram);
+        if (m_textures)
+        {
+            writer.Initialize(m_textures->vram(), kVram);
+            writer.WriteVram(psm, base, bw, x, y, value);
+        }
     }
 
     void onReset() override
@@ -394,6 +495,8 @@ public:
             info.force_progressive = true;
             info.anti_blur = true;
             info.adapt_to_internal_horizontal_resolution = true;
+            info.high_resolution_scanout = resolutionScale() > 1;
+            info.quad_resolution_scanout = resolutionScale() > 2;
             // The scanout samples VRAM and requires pending GS work to be submitted.
             m_gpu.flush();
             auto scanout = m_gpu.vsync(info);
@@ -483,7 +586,13 @@ public:
         m_device.submit(cmd, &slot.fence);
         slot.width = w;
         slot.height = h;
-        slot.internalWidth = scanout.internal_width;
+        // internal_width é a largura nativa; no scanout ampliado o alvo é o
+        // múltiplo dela, para o downsample horizontal não desfazer a ampliação.
+        // O fator vem da altura entregue: sem 16x SSAA o 4x vira 2x.
+        const uint32_t scale = scanout.internal_height
+                                   ? (h + scanout.internal_height / 2) / scanout.internal_height
+                                   : 1u;
+        slot.internalWidth = scanout.internal_width * std::max(1u, scale);
         slot.pending = true;
         m_readbackWriteIdx = (m_readbackWriteIdx + 1) % kReadbackSlots;
         return true;
@@ -561,14 +670,13 @@ public:
         }
         else
         {
+            // No 4x são 18 MB por quadro: um pixel inteiro por vez, para o
+            // compilador vetorizar (byte a byte custava ~6 ms num M1 Max).
             m_presentScratch.resize(slot.bytes);
-            for (size_t i = 0; i + 3 < slot.bytes; i += 4)
-            {
-                m_presentScratch[i + 0] = rgba[i + 0];
-                m_presentScratch[i + 1] = rgba[i + 1];
-                m_presentScratch[i + 2] = rgba[i + 2];
-                m_presentScratch[i + 3] = 0xff;
-            }
+            const auto *src = reinterpret_cast<const uint32_t *>(rgba);
+            auto *dst = reinterpret_cast<uint32_t *>(m_presentScratch.data());
+            for (size_t i = 0; i < slot.bytes / 4; i++)
+                dst[i] = src[i] | 0xff000000u;
             outW = w;
         }
         m_device.unmap_host_buffer(*slot.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
@@ -636,6 +744,8 @@ private:
     size_t m_readbackWriteIdx = 0;
     Vulkan::Context m_context;
     Vulkan::Device m_device;
+    std::unique_ptr<Dra2HdTextures> m_textures;
+    PauseBackdrop m_backdrop;
     ParallelGS::GSInterface m_gpu;
     bool m_ready = false, m_failed = false;
     std::recursive_mutex m_mutex;

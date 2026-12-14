@@ -1,0 +1,26 @@
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 80b65f1..eb1a0f4 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2502,6 +2502,21 @@ void PS2Runtime::run()
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
+ 
++        // Diagnostic: DRA2_SCREENSHOT_DIR=<dir> saves the presented frame every 5 s.
++        if (const char *shotDir = std::getenv("DRA2_SCREENSHOT_DIR"))
++        {
++            static double nextShot = 5.0;
++            if (GetTime() >= nextShot)
++            {
++                Image shot = LoadImageFromTexture(frameTex);
++                ImageCrop(&shot, Rectangle{0.0f, 0.0f, static_cast<float>(presentWidth), static_cast<float>(presentHeight)});
++                ImageFormat(&shot, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
++                ExportImage(shot, TextFormat("%s/shot_%03d.png", shotDir, static_cast<int>(nextShot)));
++                UnloadImage(shot);
++                nextShot += 5.0;
++            }
++        }
++
+         BeginDrawing();
+         ClearBackground(BLACK);
+         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));

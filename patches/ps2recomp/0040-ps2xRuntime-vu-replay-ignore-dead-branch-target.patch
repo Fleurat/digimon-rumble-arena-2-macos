@@ -1,0 +1,14 @@
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index dd1b5dd..2936e78 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -2215,6 +2215,9 @@ int VU1Interpreter::replayCapture(const char *path)
+         const auto elapsed = ps2perf::wall() - started;
+         if (g_vu1NativeExecutor)
+             replay->m_state.cycles = expectedState.cycles;
++        // The target of an already-taken branch is dead state; the native executor leaves it alone.
++        if (g_vu1NativeExecutor && !replay->m_state.branchPending && !expectedState.branchPending)
++            replay->m_state.branchTarget = expectedState.branchTarget;
+         if (std::memcmp(&replay->m_state, &expectedState, sizeof(expectedState)) || input != expectedData ||
+             vuGifHash != hash || vuGifBytes != bytes)
+         {

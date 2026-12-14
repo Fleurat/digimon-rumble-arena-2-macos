@@ -1,0 +1,30 @@
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index ea00016..d34d71c 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -4513,6 +4513,25 @@ void GSInterface::promote_render_pass_to_backbuffer(const RenderPass &rp)
+ 				break;
+ 			}
+ 
++			// Only an opaque, untinted copy may be replaced by its source:
++			// blending, an alpha or destination alpha test, fog, masked colour
++			// or a tinting vertex colour (a fade, for one) would be lost.
++			const uint32_t combiner_mode = (s.combiner >> COMBINER_MODE_OFFSET) & ((1u << COMBINER_MODE_BITS) - 1u);
++			const uint32_t alpha_test_mode =
++					(s.blend_mode >> BLEND_MODE_ATE_MODE_OFFSET) & ((1u << BLEND_MODE_ATE_MODE_BITS) - 1u);
++			const bool alpha_test = (s.blend_mode & BLEND_MODE_ATE_BIT) != 0 && alpha_test_mode != ATST_ALWAYS;
++			const bool neutral_color =
++					combiner_mode == COMBINER_DECAL ||
++					(combiner_mode == COMBINER_MODULATE &&
++					 (render_pass.attributes[3 * prim + 1].rgba & 0x00ffffffu) == 0x00808080u);
++			if ((s.blend_mode & (BLEND_MODE_ABE_BIT | BLEND_MODE_DATE_BIT)) != 0 || alpha_test ||
++			    (s.combiner & COMBINER_FOG_BIT) != 0 || (inst.fb.frame.desc.FBMSK & 0x00f8f8f8u) != 0 ||
++			    !neutral_color)
++			{
++				is_valid_blit = false;
++				break;
++			}
++
+ 			uint32_t tex_index = (render_pass.prim[prim].tex >> TEX_TEXTURE_INDEX_OFFSET) &
+ 			                     ((1 << TEX_TEXTURE_INDEX_BITS) - 1);
+ 

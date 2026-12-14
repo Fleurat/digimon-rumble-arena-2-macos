@@ -1,0 +1,127 @@
+From 55d87a2522e70faaaf579cd4f97bc42492e54598 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 08:21:21 +0100
+Subject: [PATCH] ps2xRuntime: toggle full screen on every key press
+
+macOS loses key releases while the full screen animation runs, so F (or F11)
+still counted as held and the next Cmd+F arrived as a key repeat, which was
+ignored: full screen only toggled every other time. Accept the repeat, with a
+short pause so a held key does not flip back and forth.
+
+A full screen request made while another app is in front is started and then
+dropped. The startup retry took the start for success and gave up.
+
+Leaving full screen now returns to a window of three quarters of the screen
+instead of 640x448.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/ps2_host_display.cpp | 47 +++++++++++++++++++-----
+ 1 file changed, 37 insertions(+), 10 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_host_display.cpp b/ps2xRuntime/src/lib/ps2_host_display.cpp
+index 314221b..52ec445 100644
+--- a/ps2xRuntime/src/lib/ps2_host_display.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_display.cpp
+@@ -27,8 +27,10 @@ namespace
+     double g_noticeUntil = 0.0;
+     bool g_fullscreenPending = false;
+     int g_framesShown = 0;
++    int g_framesFullscreen = 0;
+     int g_fullscreenRequests = 0;
+     double g_nextFullscreenRequest = 0.0;
++    double g_nextFullscreenKey = 0.0;
+ 
+     float parseAspect(const std::string &text)
+     {
+@@ -99,9 +101,9 @@ namespace
+     }
+ #endif
+ 
+-    // DRA2_WINDOW=fullscreen. macOS ignores the request while the window is not
+-    // on screen yet or the lock screen is in front, so ask again once ours is
+-    // the active app, until it takes.
++    // DRA2_WINDOW=fullscreen. macOS ignores or drops the request while the window
++    // is not on screen yet, another app is in front or the screen is locked, so
++    // ask again once ours is the active app, until full screen stays.
+     void enterRequestedFullscreen()
+     {
+         if (!g_fullscreenPending || ++g_framesShown <= 30)
+@@ -111,9 +113,12 @@ namespace
+         id window = static_cast<id>(GetWindowHandle());
+         if (ask<unsigned long>(window, "styleMask") & kStyleMaskFullScreen)
+         {
+-            g_fullscreenPending = false;
++            // Set as soon as the animation starts, and cleared again if it fails.
++            if (++g_framesFullscreen >= 60)
++                g_fullscreenPending = false;
+             return;
+         }
++        g_framesFullscreen = 0;
+         id app = ask<id>(reinterpret_cast<id>(objc_getClass("NSApplication")), "sharedApplication");
+         if (GetTime() < g_nextFullscreenRequest || (g_fullscreenRequests > 0 && !ask<BOOL>(app, "isActive")))
+             return;
+@@ -127,12 +132,38 @@ namespace
+ #endif
+     }
+ 
++    // Cmd+F or F11. macOS loses key releases while the full screen animation
++    // runs, so the key still counts as held and its next press arrives as a
++    // repeat: take that too, but not while the last animation may still run.
++    bool fullscreenKeyPressed(bool command, bool control)
++    {
++        const auto pressed = [](int key) { return IsKeyPressed(key) || IsKeyPressedRepeat(key); };
++        // Control+Cmd+F is the window menu's own full screen item.
++        if (!(pressed(KEY_F11) || (command && !control && pressed(KEY_F))) || GetTime() < g_nextFullscreenKey)
++            return false;
++        g_nextFullscreenKey = GetTime() + 1.5;
++        return true;
++    }
++
++    // Sizes are in points. The window is centred on the current screen.
++    void placeWindow(float width, float height)
++    {
++        const int monitor = GetCurrentMonitor();
++        const Vector2 origin = GetMonitorPosition(monitor);
++        SetWindowSize(static_cast<int>(std::lround(width)), static_cast<int>(std::lround(height)));
++        SetWindowPosition(static_cast<int>(origin.x + (GetMonitorWidth(monitor) - width) * 0.5f),
++                          static_cast<int>(origin.y + (GetMonitorHeight(monitor) - height) * 0.5f));
++    }
++
+     void applyWindowSetting(const std::string &value)
+     {
+         if (value.empty())
+             return;
+         if (value == "fullscreen")
+         {
++            // The window that leaving full screen comes back to.
++            const int monitor = GetCurrentMonitor();
++            placeWindow(GetMonitorWidth(monitor) * 0.75f, GetMonitorHeight(monitor) * 0.75f);
+             g_fullscreenPending = true;
+             return;
+         }
+@@ -169,10 +200,7 @@ namespace
+         pointsWide *= shrink;
+         pointsHigh *= shrink;
+ 
+-        SetWindowSize(static_cast<int>(std::lround(pointsWide)), static_cast<int>(std::lround(pointsHigh)));
+-        const Vector2 origin = GetMonitorPosition(monitor);
+-        SetWindowPosition(static_cast<int>(origin.x + (monitorWide - pointsWide) * 0.5f),
+-                          static_cast<int>(origin.y + (monitorHigh - pointsHigh) * 0.5f));
++        placeWindow(pointsWide, pointsHigh);
+         std::fprintf(stderr, "[display] window %s -> %.0fx%.0f points (scale %.1f)\n",
+                      value.c_str(), pointsWide, pointsHigh, scale.x);
+     }
+@@ -201,8 +229,7 @@ namespace ps2display
+ 
+         const bool command = IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
+         const bool control = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+-        // Control+Cmd+F is the window menu's own full screen item.
+-        if (IsKeyPressed(KEY_F11) || (command && !control && IsKeyPressed(KEY_F)))
++        if (fullscreenKeyPressed(command, control))
+         {
+             g_fullscreenPending = false;
+             toggleFullscreen();
+-- 
+2.54.0 (Apple Git-157)
+

@@ -290,13 +290,22 @@ namespace
         it->second(rdram, ctx, runtime);
     }
 
-    // O fragmento 0x3a886c termina no LD de 0x3a888c, sem registrar esse PC.
-    // 0x3a8888 contém somente NOP antes do mesmo epílogo LD/JR/ADDIU.
-    // Reutilizar a entrada gerada preserva o epílogo ao retomar pelo scheduler.
-    void resumeDmaWaitEpilogue(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    // Laços de espera de DMA (BC0F): se o scheduler interrompe um deles, a
+    // retomada entra num fragmento que termina em um PC não registrado, e a
+    // thread principal morre (tela congelada). Em cada caso a palavra anterior
+    // a esse PC é o NOP do delay slot, então a entrada gerada ali continua do
+    // mesmo ponto. Os quatro endereços cobrem todos os BC0F assim no binário.
+    struct DmaWaitExit
     {
-        entry_003a8888_0x3a8888(rdram, ctx, runtime);
-    }
+        uint32_t pc;
+        PS2Runtime::RecompiledFunction resume;
+    };
+    constexpr DmaWaitExit kDmaWaitExits[] = {
+        {0x003A86FCu, entry_003a86f8_0x3a86f8},
+        {0x003A888Cu, entry_003a8888_0x3a8888},
+        {0x00427648u, entry_00427644_0x427644},
+        {0x00427764u, entry_00427760_0x427760},
+    };
 
     void apply(PS2Runtime &runtime)
     {
@@ -323,7 +332,10 @@ namespace
         std::fprintf(stderr, "[dra2] %zu/%zu SDK bindings aplicados\n", bound, std::size(kSdkBindings));
 
         // Depois dos bindings do SDK, para sobrescrever os handlers genéricos.
-        runtime.replaceFunction(0x003A888Cu, resumeDmaWaitEpilogue);
+        for (const DmaWaitExit &exit : kDmaWaitExits)
+        {
+            runtime.replaceFunction(exit.pc, exit.resume);
+        }
         runtime.replaceFunction(0x00408B68u, ttyWrite);
         runtime.replaceFunction(0x0040B168u, sifBindRpcBlocking);
         runtime.replaceFunction(0x003F2CD0u, padPortOpenMultitap);

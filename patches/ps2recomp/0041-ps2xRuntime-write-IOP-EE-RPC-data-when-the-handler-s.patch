@@ -1,0 +1,103 @@
+From f30b25adc5bb49dc0cb5a19bfeab93695cf775c7 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 02:53:12 +0100
+Subject: [PATCH 41/42] ps2xRuntime: write IOP->EE RPC data when the handler
+ starts
+
+callEeRpcFromIop copied the send data into the EE server buffer when the
+IOP made the call, but only queued the handler. A second call before the
+first handler ran overwrote the buffer, so one message was seen twice and
+the other lost. DRA2 reports finished disc reads this way: a match stayed
+on LOADING because the completion of one .res file never arrived.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/ee_scheduler.h  |  3 +++
+ ps2xRuntime/src/lib/Kernel/EeScheduler.cpp  |  8 ++++++++
+ ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp | 18 +++++++++++++++---
+ 3 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index c9abbfd..3d5d486 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -100,6 +100,9 @@ struct GuestInvocation
+     uint64_t tag = 0;
+     R5900Context context{};
+     std::function<void(const R5900Context &, R5900Context &)> onComplete;
++    // Runs when a queued invocation is about to start, for data that must not
++    // be written while earlier invocations of the same handler are still queued.
++    std::function<void()> onStart;
+ };
+ 
+ struct GuestThread
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index e2ad9ab..b964bd8 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -194,6 +194,10 @@ void EeScheduler::run()
+                 {
+                     SET_GPR_U32(&invocation.context, 29, invocationStackTop());
+                 }
++                if (invocation.onStart)
++                {
++                    invocation.onStart();
++                }
+                 owner->invocations.push_back(std::move(invocation));
+             }
+         }
+@@ -264,6 +268,10 @@ void EeScheduler::run()
+             {
+                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
+             }
++            if (invocation.onStart)
++            {
++                invocation.onStart();
++            }
+             running->invocations.push_back(std::move(invocation));
+             continue;
+         }
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+index 522b520..4134595 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -1051,14 +1051,19 @@ namespace ps2_syscalls
+         if (!runtime->hasFunction(function))
+             return false;
+ 
+-        // SIF DMA of the send data into the EE server buffer.
++        // SIF DMA of the send data into the EE server buffer. The call is only
++        // queued here, and the IOP may issue another one before the handler runs,
++        // so the buffer is written when this invocation starts.
++        uint8_t *dst = nullptr;
++        std::vector<uint8_t> payload;
+         if (send && sendSize != 0u && buffer != 0u)
+         {
+-            uint8_t *const dst = getMemPtr(rdram, buffer);
++            dst = getMemPtr(rdram, buffer);
+             uint8_t *const dstLast = getMemPtr(rdram, buffer + sendSize - 1u);
+             if (!dst || !dstLast || static_cast<size_t>(dstLast - dst) != sendSize - 1u)
+                 return false;
+-            std::memcpy(dst, send, sendSize);
++            const auto *bytes = static_cast<const uint8_t *>(send);
++            payload.assign(bytes, bytes + sendSize);
+         }
+ 
+         // The EE server thread (sceSifRpcLoop) would run func(rpc_number, buf, size).
+@@ -1078,6 +1083,13 @@ namespace ps2_syscalls
+             if (done)
+                 done(getRegU32(&finished, 2));
+         };
++        if (dst)
++        {
++            invocation.onStart = [dst, payload = std::move(payload)]
++            {
++                std::memcpy(dst, payload.data(), payload.size());
++            };
++        }
+         runtime->eeScheduler().queueInvocation(std::move(invocation));
+         return true;
+     }
+-- 
+2.54.0 (Apple Git-157)
+

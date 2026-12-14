@@ -1,0 +1,34 @@
+From a4153097bfe55856334465cab216f7d09c909f81 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 04:04:18 +0100
+Subject: [PATCH 45/46] ps2xRuntime: keep the keyboard active when a gamepad is
+ present
+
+Any device reported as gamepad 0 switched the keyboard off. Both now feed
+port 0; port 1 still needs its own gamepad.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/ps2_pad.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 34f0a4f..c474d2b 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -132,8 +132,10 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+         data[4] = static_cast<uint8_t>(128 + rx * 127);
+         data[5] = static_cast<uint8_t>(128 + ry * 127);
+     }
+-    // Cmd chords belong to the window (full screen, aspect ratio, quit).
+-    else if (port == 0 && !IsKeyDown(KEY_LEFT_SUPER) && !IsKeyDown(KEY_RIGHT_SUPER))
++    // The keyboard works for player one alongside a gamepad, so that a device the
++    // system lists as a gamepad cannot take the keys away. Cmd chords belong to
++    // the window (full screen, aspect ratio, quit).
++    if (port == 0 && !IsKeyDown(KEY_LEFT_SUPER) && !IsKeyDown(KEY_RIGHT_SUPER))
+     {
+         if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+             clearBit(PAD_UP);
+-- 
+2.54.0 (Apple Git-157)
+

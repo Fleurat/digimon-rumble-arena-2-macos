@@ -1,0 +1,96 @@
+From 601301746fef71b92982dfac37bdc7a6b0ecd994 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 02:53:12 +0100
+Subject: [PATCH 42/42] ps2xRuntime: do not mirror controller port 0 on other
+ ports
+
+Every open port reported a stable pad fed by the same keyboard or gamepad,
+so DRA2 saw a second player who copied all input. Ports other than 0 are now
+connected only when a host gamepad with that index exists.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp | 12 ++++++++++--
+ ps2xRuntime/src/lib/ps2_pad.cpp          |  9 +++++----
+ 2 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index 9a3e9e1..c365b7b 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -200,6 +200,14 @@ namespace ps2_stubs
+             }
+         }
+ 
++        // Port 0 is always plugged in (keyboard or first gamepad). Any other port
++        // needs its own host gamepad: mirroring port 0 makes games see a second
++        // player who copies every input.
++        bool hostPadConnected(int port)
++        {
++            return port == 0 || IsGamepadAvailable(port);
++        }
++
+         PadPortState *lookupPadPortStateLocked(int port, int slot)
+         {
+             if (port < 0 || port >= static_cast<int>(kPadPortCount))
+@@ -268,7 +276,7 @@ namespace ps2_stubs
+ 
+         bool readPadPortData(int port, int slot, PS2Runtime *runtime, uint8_t *outData, uint32_t dataAddr)
+         {
+-            if (!outData)
++            if (!outData || !hostPadConnected(port))
+             {
+                 return false;
+             }
+@@ -458,7 +466,7 @@ namespace ps2_stubs
+         PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+                                                            static_cast<int>(getRegU32(ctx, 5)));
+         int32_t state = kPadStateDisconnected;
+-        if (portState && portState->open)
++        if (portState && portState->open && hostPadConnected(static_cast<int>(getRegU32(ctx, 4))))
+         {
+             if (portState->transientState != 0u)
+             {
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 36319d1..7dbe3c1 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -70,7 +70,7 @@ namespace
+     };
+ }
+ 
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+ {
+     if (!data || size < 32)
+         return false;
+@@ -83,7 +83,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+ 
+     uint16_t btns = 0xFFFFu;
+-    constexpr int kGamepad = 0;
++    const int kGamepad = port;
+     const bool useGamepad = IsGamepadAvailable(kGamepad);
+     auto clearBit = [&btns](uint16_t mask)
+     { btns &= ~mask; };
+@@ -132,7 +132,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+         data[4] = static_cast<uint8_t>(128 + rx * 127);
+         data[5] = static_cast<uint8_t>(128 + ry * 127);
+     }
+-    else
++    else if (port == 0)
+     {
+         if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+             clearBit(PAD_UP);
+@@ -167,6 +167,7 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+     data[2] = static_cast<uint8_t>(btns & 0xFF);
+     data[3] = static_cast<uint8_t>(btns >> 8);
+     static PadTrace trace;
+-    trace.apply(data);
++    if (port == 0)
++        trace.apply(data);
+     return true;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

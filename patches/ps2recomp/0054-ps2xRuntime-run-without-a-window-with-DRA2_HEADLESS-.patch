@@ -1,0 +1,202 @@
+From 73c569856c3b13f0aca85f009146ae624bda86df Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:55:52 +0100
+Subject: [PATCH] ps2xRuntime: run without a window with DRA2_HEADLESS=1
+
+raylib cannot create a window while the display is asleep, and start-up then
+crashes, so automated runs had to wait for someone to be at the computer.
+With DRA2_HEADLESS=1 no window or GL context is made: audio, pad replay and
+the GPU renderer work as before, and DRA2_SCREENSHOT_DIR saves the latched
+frames. The aspect comes from DRA2_ASPECT, or from DRA2_WINDOW when that is
+auto.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../include/runtime/ps2_host_display.h        |  4 +
+ ps2xRuntime/src/lib/ps2_host_display.cpp      | 20 +++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp           | 90 +++++++++++++++++--
+ 3 files changed, 107 insertions(+), 7 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/ps2_host_display.h b/ps2xRuntime/include/runtime/ps2_host_display.h
+index 236f478..862e707 100644
+--- a/ps2xRuntime/include/runtime/ps2_host_display.h
++++ b/ps2xRuntime/include/runtime/ps2_host_display.h
+@@ -22,6 +22,10 @@ namespace ps2display
+     // Host thread, right after the window is created.
+     void initialize();
+ 
++    // Instead of initialize() when there is no window (DRA2_HEADLESS): sets the
++    // aspect from DRA2_ASPECT, or from DRA2_WINDOW when that is auto.
++    void initializeHeadless();
++
+     // Host thread, once per presented frame: keys, window size and notice.
+     void update();
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_host_display.cpp b/ps2xRuntime/src/lib/ps2_host_display.cpp
+index 305cf8d..e87ca35 100644
+--- a/ps2xRuntime/src/lib/ps2_host_display.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_display.cpp
+@@ -262,6 +262,26 @@ void main()
+ 
+ namespace ps2display
+ {
++    void initializeHeadless()
++    {
++        g_setting = parseAspect(environment("DRA2_ASPECT"));
++        float aspect = g_setting;
++        if (g_setting == kAuto)
++        {
++            // Without a window, "auto" follows the window size that was asked for.
++            int width = 0, height = 0;
++            if (std::sscanf(environment("DRA2_WINDOW").c_str(), "%dx%d", &width, &height) != 2 || height <= 0)
++            {
++                width = 16;
++                height = 9;
++            }
++            aspect = std::clamp(static_cast<float>(width) / height, kOriginalAspect, kWidestAspect);
++        }
++        g_aspect = aspect;
++        g_widescreenFactor.store(aspect > 0.0f ? aspect / kOriginalAspect : 1.0f,
++                                 std::memory_order_relaxed);
++    }
++
+     void initialize()
+     {
+         g_setting = parseAspect(environment("DRA2_ASPECT"));
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 80d54d8..b3f4238 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -723,6 +723,56 @@ bool PS2Runtime::syncCoreSubsystems()
+     return true;
+ }
+ 
++// DRA2_HEADLESS=1 runs without a window, for tests while the display is locked
++// or asleep (no window can be created then). Audio and pad replay work as usual,
++// and DRA2_SCREENSHOT_DIR saves the frames that would be shown.
++static bool headlessRun()
++{
++    static const bool headless = [] {
++        const char *value = std::getenv("DRA2_HEADLESS");
++        return value && *value && std::strcmp(value, "0") != 0;
++    }();
++    return headless;
++}
++
++// One host frame without a window: latch the game's frame on each new vblank,
++// and save it every 5 s when asked to.
++static void presentHeadless(PS2Runtime *rt)
++{
++    static uint64_t s_lastTick = std::numeric_limits<uint64_t>::max();
++    static std::vector<uint8_t> s_pixels;
++    static uint32_t s_width = 0u, s_height = 0u;
++    static const auto s_start = std::chrono::steady_clock::now();
++    static double s_nextShot = 5.0;
++
++    const uint64_t tick = rt->eeScheduler().currentVSyncTick();
++    if (tick != s_lastTick)
++    {
++        s_lastTick = tick;
++        rt->gs().latchHostPresentationFrame();
++        uint32_t displayFbp = 0u, sourceFbp = 0u;
++        bool preferred = false;
++        if (!rt->gs().copyLatchedHostPresentationFrame(s_pixels, s_width, s_height,
++                                                       &displayFbp, &sourceFbp, &preferred))
++            s_width = s_height = 0u;
++    }
++
++    const char *shotDir = std::getenv("DRA2_SCREENSHOT_DIR");
++    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_start).count();
++    if (!shotDir || elapsed < s_nextShot)
++        return;
++    if (s_width && s_height && s_pixels.size() >= static_cast<size_t>(s_width) * s_height * 4u)
++    {
++        Image shot = {s_pixels.data(), static_cast<int>(s_width), static_cast<int>(s_height), 1,
++                      PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++        Image rgb = ImageCopy(shot);
++        ImageFormat(&rgb, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
++        ExportImage(rgb, TextFormat("%s/shot_%03d.png", shotDir, static_cast<int>(s_nextShot)));
++        UnloadImage(rgb);
++    }
++    s_nextShot += 5.0;
++}
++
+ bool PS2Runtime::initialize(const char *title)
+ {
+     try
+@@ -741,13 +791,21 @@ bool PS2Runtime::initialize(const char *title)
+ #if defined(PLATFORM_VITA)
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+ #else
+-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+-        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
++        if (!headlessRun())
++        {
++            SetConfigFlags(FLAG_WINDOW_RESIZABLE);
++            InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
++        }
+         InitAudioDevice();
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+         if (IsAudioDeviceReady())
+             ps2audio::startSpu2Stream();
+ #endif
++        if (headlessRun())
++        {
++            ps2display::initializeHeadless();
++            return true;
++        }
+         SetTargetFPS(60);
+         ps2display::initialize();
+         if (m_debugUiInitCallback)
+@@ -2386,9 +2444,15 @@ void PS2Runtime::run()
+     RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
+ 
+     // A blank image to use as a framebuffer
+-    Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+-    Texture2D frameTex = LoadTextureFromImage(blank);
+-    UnloadImage(blank);
++    const bool headless = headlessRun();
++    Texture2D frameTex{};
++    if (!headless)
++    {
++        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
++        frameTex = LoadTextureFromImage(blank);
++        UnloadImage(blank);
++    }
++    auto nextFrame = std::chrono::steady_clock::now();
+ 
+     std::atomic<bool> gameThreadFinished{false};
+ 
+@@ -2502,6 +2566,15 @@ void PS2Runtime::run()
+         });
+         ps2perf::report(ps2perf::guestCounter(m_memory.getRDRAM()), m_memory.gs().vsyncTick.load());
+         ps2perf::Scope presentScope(ps2perf::Present);
++        if (headless)
++        {
++            presentHeadless(this);
++            ps2pad::update(false);
++            nextFrame = std::max(nextFrame + std::chrono::microseconds(16667),
++                                 std::chrono::steady_clock::now());
++            std::this_thread::sleep_until(nextFrame);
++            continue;
++        }
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
+@@ -2571,8 +2644,11 @@ void PS2Runtime::run()
+         m_debugUiInitialized = false;
+     }
+     ps2pad::shutdown();
+-    UnloadTexture(frameTex);
+-    CloseWindow();
++    if (!headless)
++    {
++        UnloadTexture(frameTex);
++        CloseWindow();
++    }
+ 
+     RUNTIME_LOG("[run] exiting loop");
+ }
+-- 
+2.54.0 (Apple Git-157)
+

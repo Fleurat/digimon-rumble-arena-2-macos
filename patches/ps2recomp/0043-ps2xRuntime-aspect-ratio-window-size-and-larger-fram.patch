@@ -1,0 +1,511 @@
+From ac3d73a00b6e9339e3d110d0432a3afe29e461c1 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 04:04:18 +0100
+Subject: [PATCH 43/46] ps2xRuntime: aspect ratio, window size and larger
+ frames
+
+DRA2_ASPECT (auto, 4:3, 16:10, 16:9, 21:9, 32:9 or W:H) sets the shape the
+frame is shown at, and DRA2_WINDOW (fullscreen, 720p to 4k, or WxH) the
+window at start. Cmd+F or F11 toggle full screen and Cmd+0..5 change the
+shape while playing. Escape is the Circle button and no longer closes the
+window. A game override can read the widening factor to widen its view.
+
+Frames above 640x512 are accepted up to 4096x4096, for renderers that scan
+out at a higher resolution.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/CMakeLists.txt                    |   1 +
+ .../include/runtime/ps2_host_display.h        |  38 +++
+ ps2xRuntime/src/lib/gs/gs_frontend.cpp        |  11 +-
+ ps2xRuntime/src/lib/ps2_host_display.cpp      | 252 ++++++++++++++++++
+ ps2xRuntime/src/lib/ps2_pad.cpp               |   3 +-
+ ps2xRuntime/src/lib/ps2_runtime.cpp           |  57 ++--
+ 6 files changed, 333 insertions(+), 29 deletions(-)
+ create mode 100644 ps2xRuntime/include/runtime/ps2_host_display.h
+ create mode 100644 ps2xRuntime/src/lib/ps2_host_display.cpp
+
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 589d768..22eb99f 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -383,6 +383,7 @@ add_library(ps2_runtime STATIC
+     src/lib/gs/ps2_gs_memory.cpp
+     src/lib/gs/gs_frontend.cpp
+     src/lib/gs/gs_cpu_backend.cpp
++    src/lib/ps2_host_display.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_pad.cpp
+diff --git a/ps2xRuntime/include/runtime/ps2_host_display.h b/ps2xRuntime/include/runtime/ps2_host_display.h
+new file mode 100644
+index 0000000..2432a12
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_host_display.h
+@@ -0,0 +1,38 @@
++#ifndef PS2_HOST_DISPLAY_H
++#define PS2_HOST_DISPLAY_H
++
++// How the host window shows the game: window size, full screen and aspect ratio.
++// ps2_runtime.h deliberately does not include this header, so changing it does
++// not rebuild the recompiled game code.
++//
++// Environment:
++//   DRA2_ASPECT  auto | 4:3 | 16:10 | 16:9 | 21:9 | 32:9 | W:H
++//                unset keeps square pixels (the previous behaviour)
++//   DRA2_WINDOW  fullscreen | 720p | 1080p | 1440p | 4k | WIDTHxHEIGHT (pixels)
++//   DRA2_FILTER  smooth (default) | sharp
++//
++// Keys: Cmd+F or F11 toggles full screen. Cmd+0 selects the automatic aspect,
++// Cmd+1..5 select 4:3, 16:10, 16:9, 21:9 and 32:9.
++namespace ps2display
++{
++    // Host thread, right after the window is created.
++    void initialize();
++
++    // Host thread, once per presented frame: keys, window size and notice.
++    void update();
++
++    // Width / height the picture is presented at, or 0 for square pixels.
++    float presentationAspect();
++
++    // How many times wider than 4:3 the picture is. Game overrides multiply
++    // their horizontal field of view by this. Safe on any thread.
++    float widescreenFactor();
++
++    // Message about the last setting change while it should stay on screen,
++    // or nullptr.
++    const char *notice();
++
++    bool smoothFiltering();
++}
++
++#endif
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index d084ab9..e99c95d 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -551,13 +551,16 @@ void GS::latchHostPresentationFrame()
+     {
+         std::vector<uint8_t> gpuPixels;
+         uint32_t gpuWidth = 0, gpuHeight = 0;
++        // The sink may render above native resolution. Rows are stored with a
++        // stride of at least kHostFrameWidth, as CPU frames are.
+         if (m_gifSink->copyPresentationFrame(gpuPixels, gpuWidth, gpuHeight) &&
+-            gpuWidth != 0 && gpuHeight != 0 && gpuWidth <= kHostFrameWidth &&
++            gpuWidth != 0 && gpuHeight != 0 && gpuWidth <= 4096u && gpuHeight <= 4096u &&
+             gpuPixels.size() >= static_cast<size_t>(gpuWidth) * gpuHeight * 4u)
+         {
+-            std::vector<uint8_t> framed(static_cast<size_t>(kHostFrameWidth) * gpuHeight * 4u, 0u);
++            const uint32_t stride = std::max(gpuWidth, kHostFrameWidth);
++            std::vector<uint8_t> framed(static_cast<size_t>(stride) * gpuHeight * 4u, 0u);
+             for (uint32_t y = 0; y < gpuHeight; ++y)
+-                std::memcpy(framed.data() + static_cast<size_t>(y) * kHostFrameWidth * 4u,
++                std::memcpy(framed.data() + static_cast<size_t>(y) * stride * 4u,
+                             gpuPixels.data() + static_cast<size_t>(y) * gpuWidth * 4u,
+                             static_cast<size_t>(gpuWidth) * 4u);
+             std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+@@ -663,7 +666,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
+     if (outWidth != 0u && outHeight != 0u)
+     {
+-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
++        const size_t sourceRowBytes = static_cast<size_t>(std::max(outWidth, kHostFrameWidth)) * 4u;
+         for (uint32_t y = 0; y < outHeight; ++y)
+         {
+             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;
+diff --git a/ps2xRuntime/src/lib/ps2_host_display.cpp b/ps2xRuntime/src/lib/ps2_host_display.cpp
+new file mode 100644
+index 0000000..314221b
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_host_display.cpp
+@@ -0,0 +1,252 @@
++#include "runtime/ps2_host_display.h"
++#include "ps2_host_backend.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++#if defined(__APPLE__)
++#include <objc/message.h>
++#include <objc/runtime.h>
++#endif
++
++namespace
++{
++    constexpr float kOriginalAspect = 4.0f / 3.0f;
++    constexpr float kWidestAspect = 32.0f / 9.0f;
++    constexpr float kSquarePixels = 0.0f;
++    constexpr float kAuto = -1.0f;
++
++    float g_setting = kSquarePixels;
++    float g_aspect = kSquarePixels;
++    std::atomic<float> g_widescreenFactor{1.0f};
++    std::string g_notice;
++    double g_noticeUntil = 0.0;
++    bool g_fullscreenPending = false;
++    int g_framesShown = 0;
++    int g_fullscreenRequests = 0;
++    double g_nextFullscreenRequest = 0.0;
++
++    float parseAspect(const std::string &text)
++    {
++        if (text.empty() || text == "native")
++            return kSquarePixels;
++        if (text == "auto")
++            return kAuto;
++        // "21:9" screens are really 64:27 (2560x1080) or close to it.
++        if (text == "21:9")
++            return 64.0f / 27.0f;
++
++        float width = 0.0f, height = 0.0f;
++        const size_t colon = text.find(':');
++        if (colon != std::string::npos)
++        {
++            width = std::strtof(text.c_str(), nullptr);
++            height = std::strtof(text.c_str() + colon + 1, nullptr);
++        }
++        else
++        {
++            width = std::strtof(text.c_str(), nullptr);
++            height = 1.0f;
++        }
++        if (width > 0.0f && height > 0.0f)
++            return std::clamp(width / height, kOriginalAspect, kWidestAspect);
++
++        std::fprintf(stderr, "[display] unknown aspect '%s', using auto\n", text.c_str());
++        return kAuto;
++    }
++
++    void refreshAspect()
++    {
++        float aspect = g_setting;
++        if (g_setting == kAuto)
++        {
++            const float height = static_cast<float>(std::max(1, GetScreenHeight()));
++            aspect = std::clamp(static_cast<float>(GetScreenWidth()) / height,
++                                kOriginalAspect, kWidestAspect);
++        }
++        g_aspect = aspect;
++        g_widescreenFactor.store(aspect > 0.0f ? aspect / kOriginalAspect : 1.0f,
++                                 std::memory_order_relaxed);
++    }
++
++    void show(const std::string &message)
++    {
++        g_notice = message;
++        g_noticeUntil = GetTime() + 2.0;
++    }
++
++    void toggleFullscreen()
++    {
++#if defined(__APPLE__)
++        // The native macOS full screen: its own Space, no menu bar, no change
++        // of display resolution, and it keeps clear of the camera notch.
++        id window = static_cast<id>(GetWindowHandle());
++        reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(window, sel_registerName("toggleFullScreen:"), nullptr);
++#else
++        ToggleBorderlessWindowed();
++#endif
++    }
++
++#if defined(__APPLE__)
++    template <typename Result>
++    Result ask(id receiver, const char *selector)
++    {
++        return reinterpret_cast<Result (*)(id, SEL)>(objc_msgSend)(receiver, sel_registerName(selector));
++    }
++#endif
++
++    // DRA2_WINDOW=fullscreen. macOS ignores the request while the window is not
++    // on screen yet or the lock screen is in front, so ask again once ours is
++    // the active app, until it takes.
++    void enterRequestedFullscreen()
++    {
++        if (!g_fullscreenPending || ++g_framesShown <= 30)
++            return;
++#if defined(__APPLE__)
++        constexpr unsigned long kStyleMaskFullScreen = 1ul << 14;
++        id window = static_cast<id>(GetWindowHandle());
++        if (ask<unsigned long>(window, "styleMask") & kStyleMaskFullScreen)
++        {
++            g_fullscreenPending = false;
++            return;
++        }
++        id app = ask<id>(reinterpret_cast<id>(objc_getClass("NSApplication")), "sharedApplication");
++        if (GetTime() < g_nextFullscreenRequest || (g_fullscreenRequests > 0 && !ask<BOOL>(app, "isActive")))
++            return;
++        g_nextFullscreenRequest = GetTime() + 3.0;
++        toggleFullscreen();
++        if (++g_fullscreenRequests >= 4)
++            g_fullscreenPending = false;
++#else
++        toggleFullscreen();
++        g_fullscreenPending = false;
++#endif
++    }
++
++    void applyWindowSetting(const std::string &value)
++    {
++        if (value.empty())
++            return;
++        if (value == "fullscreen")
++        {
++            g_fullscreenPending = true;
++            return;
++        }
++
++        int width = 0, height = 0;
++        if (std::sscanf(value.c_str(), "%dx%d", &width, &height) != 2)
++        {
++            if (value == "720p")
++                height = 720;
++            else if (value == "1080p" || value == "fullhd")
++                height = 1080;
++            else if (value == "1440p" || value == "2k")
++                height = 1440;
++            else if (value == "2160p" || value == "4k")
++                height = 2160;
++            // The preset names the height; the width follows the aspect.
++            width = static_cast<int>(std::lround(height * (g_setting > 0.0f ? g_setting : 16.0f / 9.0f)));
++        }
++        if (width < 320 || height < 240)
++        {
++            std::fprintf(stderr, "[display] unknown window size '%s'\n", value.c_str());
++            return;
++        }
++
++        // Sizes are in screen pixels; Retina windows are measured in points.
++        const Vector2 scale = GetWindowScaleDPI();
++        float pointsWide = width / std::max(1.0f, scale.x);
++        float pointsHigh = height / std::max(1.0f, scale.y);
++
++        const int monitor = GetCurrentMonitor();
++        const float monitorWide = static_cast<float>(GetMonitorWidth(monitor));
++        const float monitorHigh = static_cast<float>(GetMonitorHeight(monitor));
++        const float shrink = std::min({1.0f, monitorWide / pointsWide, (monitorHigh - 80.0f) / pointsHigh});
++        pointsWide *= shrink;
++        pointsHigh *= shrink;
++
++        SetWindowSize(static_cast<int>(std::lround(pointsWide)), static_cast<int>(std::lround(pointsHigh)));
++        const Vector2 origin = GetMonitorPosition(monitor);
++        SetWindowPosition(static_cast<int>(origin.x + (monitorWide - pointsWide) * 0.5f),
++                          static_cast<int>(origin.y + (monitorHigh - pointsHigh) * 0.5f));
++        std::fprintf(stderr, "[display] window %s -> %.0fx%.0f points (scale %.1f)\n",
++                     value.c_str(), pointsWide, pointsHigh, scale.x);
++    }
++
++    std::string environment(const char *name)
++    {
++        const char *value = std::getenv(name);
++        return value ? value : "";
++    }
++}
++
++namespace ps2display
++{
++    void initialize()
++    {
++        g_setting = parseAspect(environment("DRA2_ASPECT"));
++        // Escape is the controller's Circle button; it must not close the window.
++        SetExitKey(KEY_NULL);
++        applyWindowSetting(environment("DRA2_WINDOW"));
++        refreshAspect();
++    }
++
++    void update()
++    {
++        enterRequestedFullscreen();
++
++        const bool command = IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
++        const bool control = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
++        // Control+Cmd+F is the window menu's own full screen item.
++        if (IsKeyPressed(KEY_F11) || (command && !control && IsKeyPressed(KEY_F)))
++        {
++            g_fullscreenPending = false;
++            toggleFullscreen();
++        }
++
++        if (command)
++        {
++            static const struct
++            {
++                int key;
++                const char *name;
++            } choices[] = {{KEY_ZERO, "auto"}, {KEY_ONE, "4:3"}, {KEY_TWO, "16:10"},
++                           {KEY_THREE, "16:9"}, {KEY_FOUR, "21:9"}, {KEY_FIVE, "32:9"}};
++            for (const auto &choice : choices)
++            {
++                if (IsKeyPressed(choice.key))
++                {
++                    g_setting = parseAspect(choice.name);
++                    show(std::string("Aspect ") + choice.name);
++                }
++            }
++        }
++
++        refreshAspect();
++    }
++
++    float presentationAspect()
++    {
++        return g_aspect;
++    }
++
++    float widescreenFactor()
++    {
++        return g_widescreenFactor.load(std::memory_order_relaxed);
++    }
++
++    const char *notice()
++    {
++        return (!g_notice.empty() && GetTime() < g_noticeUntil) ? g_notice.c_str() : nullptr;
++    }
++
++    bool smoothFiltering()
++    {
++        static const bool smooth = environment("DRA2_FILTER") != "sharp";
++        return smooth;
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 7dbe3c1..34f0a4f 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -132,7 +132,8 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+         data[4] = static_cast<uint8_t>(128 + rx * 127);
+         data[5] = static_cast<uint8_t>(128 + ry * 127);
+     }
+-    else if (port == 0)
++    // Cmd chords belong to the window (full screen, aspect ratio, quit).
++    else if (port == 0 && !IsKeyDown(KEY_LEFT_SUPER) && !IsKeyDown(KEY_RIGHT_SUPER))
+     {
+         if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+             clearBit(PAD_UP);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index eb1a0f4..b47d462 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -15,6 +15,7 @@
+ #include "Kernel/Stubs/GS.h"
+ #include "Kernel/Stubs/MPEG.h"
+ #include "ps2_host_backend.h"
++#include "runtime/ps2_host_display.h"
+ #include "ps2_iop_host.h"
+ #include "ps2x/iop/iop_subsystem.h"
+ 
+@@ -377,6 +378,20 @@ namespace
+     }
+ }
+ 
++// The frame texture is exactly as large as the frame, so that filtering never
++// reads outside it. Frames above native resolution replace it with a larger one.
++static void ResizeFrameTexture(Texture2D &tex, uint32_t width, uint32_t height)
++{
++    if (tex.width == static_cast<int>(width) && tex.height == static_cast<int>(height))
++        return;
++    UnloadTexture(tex);
++    Image blank = GenImageColor(static_cast<int>(width), static_cast<int>(height), BLACK);
++    tex = LoadTextureFromImage(blank);
++    UnloadImage(blank);
++    SetTextureFilter(tex, ps2display::smoothFiltering() ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
++    SetTextureWrap(tex, TEXTURE_WRAP_CLAMP);
++}
++
+ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+ {
+     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+@@ -388,7 +403,6 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     static uint32_t s_lastHeight = 0u;
+     static bool s_hasUploadedFrame = false;
+     static std::vector<uint8_t> s_scratch;
+-    static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
+ 
+     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
+     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+@@ -418,7 +432,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+                                                    &sourceFbp,
+                                                    &usedPreferredDisplaySource))
+     {
+-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
++        Image blank = GenImageColor(tex.width, tex.height, MAGENTA);
+         UpdateTexture(tex, blank.data);
+         UnloadImage(blank);
+         outWidth = FB_WIDTH;
+@@ -454,28 +468,12 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     s_lastWidth = width;
+     s_lastHeight = height;
+ 
+-    std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+-    if (!s_scratch.empty() && width != 0u && height != 0u)
++    if (width != 0u && height != 0u && s_scratch.size() >= static_cast<size_t>(width) * height * 4u)
+     {
+-        const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
+-        const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
+-        const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
+-        const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
+-        const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
+-        for (uint32_t y = 0; y < copyHeight; ++y)
+-        {
+-            const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
+-            const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
+-            if (srcOffset + copyRowBytes > s_scratch.size() ||
+-                dstOffset + copyRowBytes > s_uploadBuffer.size())
+-            {
+-                break;
+-            }
+-            std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
+-        }
++        ResizeFrameTexture(tex, width, height);
++        UpdateTexture(tex, s_scratch.data());
+     }
+ 
+-    UpdateTexture(tex, s_uploadBuffer.data());
+     outWidth = width;
+     outHeight = height;
+     s_hasUploadedFrame = true;
+@@ -746,6 +744,7 @@ bool PS2Runtime::initialize(const char *title)
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
+         SetTargetFPS(60);
++        ps2display::initialize();
+         if (m_debugUiInitCallback)
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -2523,9 +2522,13 @@ void PS2Runtime::run()
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+         const float screenWidth = static_cast<float>(GetScreenWidth());
+         const float screenHeight = static_cast<float>(GetScreenHeight());
+-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
+-        const float dstWidth = srcWidth * scale;
+-        const float dstHeight = srcHeight * scale;
++        // Square pixels unless an aspect ratio was asked for.
++        ps2display::update();
++        const float aspect = ps2display::presentationAspect() > 0.0f
++                                 ? ps2display::presentationAspect()
++                                 : srcWidth / srcHeight;
++        const float dstWidth = std::min(screenWidth, screenHeight * aspect);
++        const float dstHeight = dstWidth / aspect;
+         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+         const Rectangle dstRect{
+             (screenWidth - dstWidth) * 0.5f,
+@@ -2533,6 +2536,12 @@ void PS2Runtime::run()
+             dstWidth,
+             dstHeight};
+         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (const char *message = ps2display::notice())
++        {
++            const int size = std::max(20, GetScreenHeight() / 30);
++            DrawRectangle(10, 10, MeasureText(message, size) + 20, size + 14, Fade(BLACK, 0.6f));
++            DrawText(message, 20, 17, size, RAYWHITE);
++        }
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,21 @@
+diff --git a/util/timer.cpp b/util/timer.cpp
+index a140835..4c8c93a 100644
+--- a/util/timer.cpp
++++ b/util/timer.cpp
+@@ -138,6 +138,16 @@ void sleep_until_nsecs(int64_t timepoint)
+ 		_mm_pause();
+ #endif
+ 	}
++#elif defined(__APPLE__)
++	// macOS has no clock_nanosleep: sleep the remaining time, re-checking after wake-ups.
++	int64_t remaining;
++	while ((remaining = timepoint - get_current_time_nsecs()) > 0)
++	{
++		struct timespec ts = {};
++		ts.tv_sec = remaining / 1000000000ll;
++		ts.tv_nsec = remaining % 1000000000ll;
++		nanosleep(&ts, nullptr);
++	}
+ #else
+ 	constexpr auto timebase = CLOCK_MONOTONIC;
+ 	struct timespec ts = {};

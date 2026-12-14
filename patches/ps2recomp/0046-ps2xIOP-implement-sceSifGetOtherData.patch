@@ -1,0 +1,45 @@
+From 08bd4319024f94159ebe0ef300bcf6a279587c90 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 04:32:26 +0100
+Subject: [PATCH 46/46] ps2xIOP: implement sceSifGetOtherData
+
+The IOP-side call (sifcmd ordinal 23) returned success without copying
+anything. Sound drivers that pull sample data from EE memory with it then
+upload silence: Digimon Rumble Arena 2 played its music but none of its
+effects or voices.
+
+Copy the requested EE range into IOP RAM and report errors.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xIOP/src/emulator/services/iop_rpc.cpp | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index 9f499dd..95a8711 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -324,9 +324,18 @@ namespace ps2x::iop::detail
+             m_kernel.sleepCurrent(cpu);
+             setV0(0);
+             return true;
+-        case 23:
+-            setV0(0);
++        case 23: // sceSifGetOtherData(rd, eeSource, iopDestination, size, mode)
++        {
++            const uint32_t source = cpu.gpr[5];
++            const uint32_t destination = cpu.gpr[6];
++            const int32_t size = static_cast<int32_t>(cpu.gpr[7]);
++            // Copied at once, so both the blocking and the polled form see it done.
++            std::vector<uint8_t> data(size > 0 && size <= 0x200000 ? static_cast<size_t>(size) : 0u);
++            const bool copied = !data.empty() && m_host.readGuest(source, data.data(), data.size()) &&
++                                m_memory.writeRam(destination, data.data(), data.size());
++            setV0(copied || size == 0 ? 0u : static_cast<uint32_t>(-1));
+             return true;
++        }
+         case 24: // RemoveRpc
+         {
+             const uint32_t serverData = cpu.gpr[4];
+-- 
+2.54.0 (Apple Git-157)
+

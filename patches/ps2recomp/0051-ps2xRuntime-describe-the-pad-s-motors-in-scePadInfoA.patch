@@ -1,0 +1,92 @@
+From 2a18ca2c6732fc6d4372cf3e44d5fa88b8d16ce4 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:44:35 +0100
+Subject: [PATCH] ps2xRuntime: describe the pad's motors in scePadInfoAct
+
+scePadInfoAct ignored its term argument and answered 1 for both actuators.
+Digimon Rumble Arena 2 turns vibration on only when they describe themselves
+as a DualShock 2's do (function 1/1, sub-function 2/1, data length 0/1), so it
+never called scePadSetActDirect.
+
+https://github.com/PCSX2/pcsx2/blob/master/pcsx2/SIO/Pad/PadDualshock2.cpp
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp | 11 +++++++--
+ ps2xTest/src/pad_input_tests.cpp         | 31 ++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index a53697b..29480c7 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -486,7 +486,8 @@ namespace ps2_stubs
+ 
+     void scePadInfoAct(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        const int32_t act = static_cast<int32_t>(getRegU32(ctx, 6));
++        const int32_t act = static_cast<int32_t>(getRegU32(ctx, 6));  // a2
++        const int32_t term = static_cast<int32_t>(getRegU32(ctx, 7)); // a3
+         std::lock_guard<std::mutex> lock(g_padStateMutex);
+         const PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+                                                                  static_cast<int>(getRegU32(ctx, 5)));
+@@ -501,7 +502,13 @@ namespace ps2_stubs
+             setReturnS32(ctx, 2); // small + large motors
+             return;
+         }
+-        setReturnS32(ctx, (act < 2) ? 1 : 0);
++
++        // What a DualShock 2 answers about its small (0) and large (1) motor:
++        // function, sub-function, data length, current drawn (terms 1 to 4).
++        // Games check these before they turn vibration on.
++        static constexpr uint8_t kActuators[2][4] = {{1, 2, 0, 10}, {1, 1, 1, 20}};
++        const bool known = act < 2 && term >= 1 && term <= 4;
++        setReturnS32(ctx, known ? kActuators[act][term - 1] : 0);
+     }
+ 
+     void scePadInfoComb(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+diff --git a/ps2xTest/src/pad_input_tests.cpp b/ps2xTest/src/pad_input_tests.cpp
+index d1f696c..4c86ad8 100644
+--- a/ps2xTest/src/pad_input_tests.cpp
++++ b/ps2xTest/src/pad_input_tests.cpp
+@@ -339,6 +339,37 @@ void register_pad_input_tests()
+             closePadPort(ctx, rdram);
+         });
+ 
++        tc.Run("scePadInfoAct describes the two motors like a DualShock 2", [](TestCase &t)
++               {
++            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
++            R5900Context ctx;
++
++            ps2_stubs::scePadInit(rdram.data(), &ctx, nullptr);
++            openPadPort(ctx, rdram);
++
++            const auto infoAct = [&](int32_t act, int32_t term)
++            {
++                setRegU32(ctx, 4, 0u);
++                setRegU32(ctx, 5, 0u);
++                setRegU32(ctx, 6, static_cast<uint32_t>(act));
++                setRegU32(ctx, 7, static_cast<uint32_t>(term));
++                ps2_stubs::scePadInfoAct(rdram.data(), &ctx, nullptr);
++                return static_cast<uint32_t>(getRegU32(&ctx, 2));
++            };
++
++            // A game may leave vibration off unless these match.
++            t.Equals(infoAct(-1, 0), static_cast<uint32_t>(2), "two actuators");
++            t.Equals(infoAct(0, 1), static_cast<uint32_t>(1), "small motor function");
++            t.Equals(infoAct(0, 2), static_cast<uint32_t>(2), "small motor sub-function");
++            t.Equals(infoAct(0, 3), static_cast<uint32_t>(0), "small motor data length");
++            t.Equals(infoAct(1, 1), static_cast<uint32_t>(1), "large motor function");
++            t.Equals(infoAct(1, 2), static_cast<uint32_t>(1), "large motor sub-function");
++            t.Equals(infoAct(1, 3), static_cast<uint32_t>(1), "large motor data length");
++            t.Equals(infoAct(2, 1), static_cast<uint32_t>(0), "no third actuator");
++
++            closePadPort(ctx, rdram);
++        });
++
+         tc.Run("pads open in digital mode and switch to analog on scePadSetMainMode", [](TestCase &t)
+                {
+             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+-- 
+2.54.0 (Apple Git-157)
+

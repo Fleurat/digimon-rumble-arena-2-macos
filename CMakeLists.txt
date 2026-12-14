@@ -38,6 +38,21 @@ endif()
 # a cada entrada/saída de função MIPS (~4 MB/s e ~25% do tempo de quadro).
 option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" OFF)
 set(PS2X_IS_ARM_TARGET OFF)
+# ARM64 (Apple Silicon): o runtime usa intrínsecos SSE, traduzidos para NEON pelo
+# sse2neon. Mesma configuração do CMakeLists raiz do PS2Recomp.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
+    set(PS2X_IS_ARM_TARGET ON)
+    include(FetchContent)
+    FetchContent_Declare(
+        sse2neon
+        GIT_REPOSITORY https://github.com/DLTcollab/sse2neon.git
+        GIT_TAG v1.9.1
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(sse2neon)
+    include_directories(${sse2neon_SOURCE_DIR})
+    add_compile_definitions(USE_SSE2NEON)
+endif()
 add_subdirectory("${PS2RECOMP_DIR}/ps2xIOP" ps2xIOP EXCLUDE_FROM_ALL)
 add_subdirectory("${PS2RECOMP_DIR}/ps2xRuntime" ps2xRuntime EXCLUDE_FROM_ALL)
 
@@ -74,9 +89,22 @@ target_precompile_headers(dra2_generated PRIVATE
 # ---------------------------------------------------------------------------
 file(GLOB DRA2_OVERRIDE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/overrides/*.cpp")
 
+# A tabela gerada é um único construtor gigante, que o clang da Apple demora
+# demais para compilar. Aqui ela vira um array de dados percorrido por um laço.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(DRA2_REGISTER_TABLE "${CMAKE_CURRENT_BINARY_DIR}/register_functions_table.cpp")
+add_custom_command(
+    OUTPUT "${DRA2_REGISTER_TABLE}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compact_register_table.py"
+            "${DRA2_GENERATED_DIR}/register_functions.cpp" "${DRA2_REGISTER_TABLE}"
+    DEPENDS "${DRA2_GENERATED_DIR}/register_functions.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/compact_register_table.py"
+    VERBATIM
+)
+
 add_executable(dra2
     "${RT_DIR}/src/main.cpp"
-    "${DRA2_GENERATED_DIR}/register_functions.cpp"
+    "${DRA2_REGISTER_TABLE}"
     ${DRA2_OVERRIDE_SOURCES}
 )
 target_link_libraries(dra2 PRIVATE ps2_runtime dra2_generated)
@@ -85,7 +113,7 @@ target_include_directories(dra2 PRIVATE "${RT_DIR}/src/lib")
 
 # A tabela de funções é um construtor com ~360k atribuições. Com -O2 o GCC leva
 # cerca de 28 min; -O0 basta, porque roda uma vez só, no boot.
-set_source_files_properties("${DRA2_GENERATED_DIR}/register_functions.cpp"
+set_source_files_properties("${DRA2_REGISTER_TABLE}"
     PROPERTIES COMPILE_OPTIONS "-O0")
 
 # Etapa 3 (opcional, desligado por padrão): sink shadow paraLLEl-GS.
@@ -100,7 +128,13 @@ if(DRA2_ENABLE_PARALLEL_GS)
     set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
     set(GRANITE_AUDIO OFF CACHE BOOL "" FORCE)
     add_subdirectory("${DRA2_PARALLEL_GS_SOURCE}" parallel-gs EXCLUDE_FROM_ALL)
-    target_sources(dra2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs/dra2_parallel_gs.cpp")
+    target_sources(dra2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs/dra2_parallel_gs.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs/dra2_hd_textures.cpp")
+    # xxhash.h (0.8.3, https://github.com/Cyan4973/xxHash): nomes das texturas HD.
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/xxhash/xxhash.h")
+        message(FATAL_ERROR "Falta external/xxhash/xxhash.h (ver docs/macos.md)")
+    endif()
+    target_include_directories(dra2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/external/xxhash")
     target_include_directories(dra2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs")
     target_link_libraries(dra2 PRIVATE parallel-gs)
     target_compile_definitions(dra2 PRIVATE DRA2_HAS_PARALLEL_GS=1)

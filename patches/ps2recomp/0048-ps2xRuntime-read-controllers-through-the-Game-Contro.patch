@@ -1,0 +1,642 @@
+From 55a9a4d190c065d89cb993afd16a7ec638acc89a Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:44:34 +0100
+Subject: [PATCH] ps2xRuntime: read controllers through the Game Controller
+ framework
+
+raylib's gamepads have no vibration, and scePadSetActDirect went nowhere. On
+macOS, read DualSense, DualShock 4, Xbox, Switch Pro and MFi pads with
+GameController and drive their motors with Core Haptics. The first one shares
+port 1 with the keyboard, the second is port 2. scePadSetActAlign and
+scePadSetActDirect now reach the motors.
+
+DRA2_VIBRATION=0 keeps the motors still; DRA2_TRACE_PAD=1 prints what the game
+is told. Other platforms keep using raylib.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/CMakeLists.txt                |  14 +
+ ps2xRuntime/include/runtime/ps2_gamepad.h |  37 +++
+ ps2xRuntime/include/runtime/ps2_pad.h     |   3 +
+ ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp  |  46 +++-
+ ps2xRuntime/src/lib/ps2_gamepad.cpp       |  14 +
+ ps2xRuntime/src/lib/ps2_gamepad_apple.mm  | 318 ++++++++++++++++++++++
+ ps2xRuntime/src/lib/ps2_pad.cpp           |  34 ++-
+ ps2xRuntime/src/lib/ps2_runtime.cpp       |   3 +
+ 8 files changed, 464 insertions(+), 5 deletions(-)
+ create mode 100644 ps2xRuntime/include/runtime/ps2_gamepad.h
+ create mode 100644 ps2xRuntime/src/lib/ps2_gamepad.cpp
+ create mode 100644 ps2xRuntime/src/lib/ps2_gamepad_apple.mm
+
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 3ffb647..1458ef6 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -384,6 +384,7 @@ add_library(ps2_runtime STATIC
+     src/lib/gs/gs_frontend.cpp
+     src/lib/gs/gs_cpu_backend.cpp
+     src/lib/ps2_host_display.cpp
++    src/lib/ps2_gamepad.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_pad.cpp
+@@ -398,6 +399,19 @@ add_library(ps2_runtime STATIC
+     src/lib/games_database.cpp
+ )
+ 
++if(APPLE)
++    # Controllers and vibration through the Game Controller framework. Compiled
++    # as Objective-C++ without enabling a second language for the whole build.
++    set_source_files_properties(src/lib/ps2_gamepad_apple.mm PROPERTIES
++        LANGUAGE CXX
++        COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc"
++    )
++    target_sources(ps2_runtime PRIVATE src/lib/ps2_gamepad_apple.mm)
++    target_link_libraries(ps2_runtime PUBLIC
++        "-framework Foundation" "-framework GameController" "-framework CoreHaptics"
++    )
++endif()
++
+ if(PS2X_ENABLE_RUNTIME_LOGS)
+     target_compile_definitions(ps2_runtime PUBLIC
+         PS2_RUNTIME_LOGS=1
+diff --git a/ps2xRuntime/include/runtime/ps2_gamepad.h b/ps2xRuntime/include/runtime/ps2_gamepad.h
+new file mode 100644
+index 0000000..8a92356
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_gamepad.h
+@@ -0,0 +1,37 @@
++#ifndef PS2_GAMEPAD_H
++#define PS2_GAMEPAD_H
++
++#include <cstdint>
++
++// Game controllers with vibration, read through the system's own API. On macOS
++// that is the Game Controller framework (DualShock, DualSense, Xbox, Switch Pro
++// and MFi pads, over USB or Bluetooth). Elsewhere nothing is reported and the
++// runtime keeps using raylib's gamepads.
++//
++// Environment:
++//   DRA2_VIBRATION  0 or off keeps the motors still
++//   DRA2_TRACE_PAD  print what the game is told and which vibration it asks for
++namespace ps2pad
++{
++    struct HostPad
++    {
++        uint16_t pressed = 0; // PS2 button bits, 1 = held down
++        uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
++    };
++
++    // Main thread, once per frame after the window events were processed.
++    // Without focus the pads read as idle and the motors stop.
++    void update(bool focused);
++    // Stops the motors. Main thread.
++    void shutdown();
++
++    // Any thread. Players are numbered from 0 in the order they connected.
++    bool read(int player, HostPad &pad);
++    bool connected(int player);
++    // At least one controller is handled here, so raylib's list is not used.
++    bool available();
++    // PS2 actuator values: the small motor is on or off, the large one 0-255.
++    void setVibration(int player, uint8_t smallMotor, uint8_t largeMotor);
++}
++
++#endif
+diff --git a/ps2xRuntime/include/runtime/ps2_pad.h b/ps2xRuntime/include/runtime/ps2_pad.h
+index 7755fe6..0bd49a9 100644
+--- a/ps2xRuntime/include/runtime/ps2_pad.h
++++ b/ps2xRuntime/include/runtime/ps2_pad.h
+@@ -13,4 +13,7 @@ public:
+     bool readState(int port, int slot, uint8_t *data, size_t size);
+ };
+ 
++// Whether the game should see a controller plugged into this port.
++bool ps2PadPortConnected(int port);
++
+ #endif
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index c365b7b..a53697b 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "Pad.h"
++#include "runtime/ps2_gamepad.h"
+ 
+ namespace ps2_stubs
+ {
+@@ -58,6 +59,8 @@ namespace ps2_stubs
+             uint8_t lastData[32]{};
+             uint32_t readCount = 0u;
+             uint32_t lastReadDataAddr = 0u;
++            // Which motor each scePadSetActDirect byte drives (0 small, 1 large).
++            uint8_t actAlign[6] = {0, 1, 0xFF, 0xFF, 0xFF, 0xFF};
+         };
+ 
+         std::mutex g_padOverrideMutex;
+@@ -205,7 +208,7 @@ namespace ps2_stubs
+         // player who copies every input.
+         bool hostPadConnected(int port)
+         {
+-            return port == 0 || IsGamepadAvailable(port);
++            return ps2PadPortConnected(port);
+         }
+ 
+         PadPortState *lookupPadPortStateLocked(int port, int slot)
+@@ -702,15 +705,52 @@ namespace ps2_stubs
+ 
+     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
++        const uint8_t *align = getMemPtr(rdram, getRegU32(ctx, 6));
++        std::lock_guard<std::mutex> lock(g_padStateMutex);
++        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
++                                                           static_cast<int>(getRegU32(ctx, 5)));
++        if (portState && align)
++        {
++            std::memcpy(portState->actAlign, align, sizeof(portState->actAlign));
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
++        const int port = static_cast<int>(getRegU32(ctx, 4));
++        const int slot = static_cast<int>(getRegU32(ctx, 5));
++        const uint8_t *data = getMemPtr(rdram, getRegU32(ctx, 6));
++        uint8_t motors[2] = {0, 0};
++        bool valid = false;
++        {
++            std::lock_guard<std::mutex> lock(g_padStateMutex);
++            if (const PadPortState *portState = lookupPadPortStateLocked(port, slot); portState && data)
++            {
++                for (size_t i = 0; i < sizeof(portState->actAlign); ++i)
++                {
++                    if (portState->actAlign[i] < 2u)
++                    {
++                        motors[portState->actAlign[i]] = data[i];
++                    }
++                }
++                valid = true;
++            }
++        }
++        if (valid)
++        {
++            ps2pad::setVibration(port, motors[0], motors[1]);
++            static const bool trace = std::getenv("DRA2_TRACE_PAD") != nullptr;
++            static uint16_t last[kPadPortCount] = {};
++            const uint16_t now = static_cast<uint16_t>((motors[0] << 8) | motors[1]);
++            if (trace && last[port] != now)
++            {
++                last[port] = now;
++                std::fprintf(stderr, "[pad] port %d vibration small=%u large=%u\n", port, motors[0], motors[1]);
++            }
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_gamepad.cpp b/ps2xRuntime/src/lib/ps2_gamepad.cpp
+new file mode 100644
+index 0000000..10b3249
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_gamepad.cpp
+@@ -0,0 +1,14 @@
++#include "runtime/ps2_gamepad.h"
++
++// Platforms without a controller backend of their own (see ps2_gamepad_apple.mm).
++#if !defined(__APPLE__)
++namespace ps2pad
++{
++    void update(bool) {}
++    void shutdown() {}
++    bool read(int, HostPad &) { return false; }
++    bool connected(int) { return false; }
++    bool available() { return false; }
++    void setVibration(int, uint8_t, uint8_t) {}
++}
++#endif
+diff --git a/ps2xRuntime/src/lib/ps2_gamepad_apple.mm b/ps2xRuntime/src/lib/ps2_gamepad_apple.mm
+new file mode 100644
+index 0000000..747ea9e
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_gamepad_apple.mm
+@@ -0,0 +1,318 @@
++#include "runtime/ps2_gamepad.h"
++
++#import <CoreHaptics/CoreHaptics.h>
++#import <Foundation/Foundation.h>
++#import <GameController/GameController.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++// One motor of a controller: a haptic event that never ends, whose strength is
++// changed as the game asks.
++@interface PS2Motor : NSObject
++- (instancetype)initWithHaptics:(GCDeviceHaptics *)haptics
++                       locality:(GCHapticsLocality)locality
++                      sharpness:(float)sharpness;
++- (void)setStrength:(float)strength;
++@end
++
++@implementation PS2Motor
++{
++    GCDeviceHaptics *_haptics;
++    GCHapticsLocality _locality;
++    float _sharpness;
++    float _strength;
++    CHHapticEngine *_engine;
++    id<CHHapticPatternPlayer> _player;
++    std::atomic<bool> _lost; // the system stopped or reset the engine
++}
++
++- (instancetype)initWithHaptics:(GCDeviceHaptics *)haptics
++                       locality:(GCHapticsLocality)locality
++                      sharpness:(float)sharpness
++{
++    if ((self = [super init]))
++    {
++        _haptics = haptics;
++        _locality = [haptics.supportedLocalities containsObject:locality] ? locality : GCHapticsLocalityDefault;
++        _sharpness = sharpness;
++    }
++    return self;
++}
++
++- (BOOL)prepare
++{
++    if (_lost.exchange(false))
++    {
++        _player = nil;
++        _engine = nil;
++        _strength = 0.0f;
++    }
++    NSError *error = nil;
++    if (!_engine)
++    {
++        _engine = [_haptics createEngineWithLocality:_locality];
++        __weak PS2Motor *weak = self;
++        _engine.stoppedHandler = ^(CHHapticEngineStoppedReason) {
++            if (PS2Motor *motor = weak)
++                motor->_lost = true;
++        };
++        _engine.resetHandler = ^{
++            if (PS2Motor *motor = weak)
++                motor->_lost = true;
++        };
++        if (!_engine || ![_engine startAndReturnError:&error])
++        {
++            std::fprintf(stderr, "[pad] no vibration: %s\n", error.localizedDescription.UTF8String ?: "no engine");
++            _engine = nil;
++            return NO;
++        }
++    }
++    if (!_player)
++    {
++        NSArray<CHHapticEventParameter *> *parameters = @[
++            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f],
++            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:_sharpness]
++        ];
++        CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
++                                                             parameters:parameters
++                                                           relativeTime:0
++                                                               duration:GCHapticDurationInfinite];
++        CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[ event ] parameters:@[] error:&error];
++        _player = pattern ? [_engine createPlayerWithPattern:pattern error:&error] : nil;
++        if (!_player)
++        {
++            std::fprintf(stderr, "[pad] no vibration: %s\n", error.localizedDescription.UTF8String ?: "no player");
++            return NO;
++        }
++    }
++    return YES;
++}
++
++- (void)setStrength:(float)strength
++{
++    if (strength == _strength && !_lost)
++        return;
++    NSError *error = nil;
++    if (strength <= 0.0f)
++    {
++        [_player stopAtTime:CHHapticTimeImmediate error:&error];
++        _player = nil;
++        _strength = 0.0f;
++        return;
++    }
++    if (![self prepare])
++        return;
++    const BOOL starting = _strength <= 0.0f;
++    CHHapticDynamicParameter *level =
++        [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
++                                                        value:strength
++                                                 relativeTime:0];
++    [_player sendParameters:@[ level ] atTime:CHHapticTimeImmediate error:&error];
++    if (starting)
++        [_player startAtTime:CHHapticTimeImmediate error:&error];
++    _strength = strength;
++}
++@end
++
++namespace
++{
++    constexpr int kPlayers = 4;
++
++    // PS2 digital button bits (see the pad's data bytes 2 and 3).
++    constexpr uint16_t kSelect = 1u << 0, kL3 = 1u << 1, kR3 = 1u << 2, kStart = 1u << 3;
++    constexpr uint16_t kUp = 1u << 4, kRight = 1u << 5, kDown = 1u << 6, kLeft = 1u << 7;
++    constexpr uint16_t kL2 = 1u << 8, kR2 = 1u << 9, kL1 = 1u << 10, kR1 = 1u << 11;
++    constexpr uint16_t kTriangle = 1u << 12, kCircle = 1u << 13, kCross = 1u << 14, kSquare = 1u << 15;
++
++    struct Slot // main thread only
++    {
++        GCController *controller = nil;
++        PS2Motor *large = nil;
++        PS2Motor *small = nil;
++    };
++
++    Slot g_slots[kPlayers];
++    std::mutex g_mutex; // guards the two arrays below
++    ps2pad::HostPad g_pads[kPlayers];
++    bool g_connected[kPlayers] = {};
++    std::atomic<int> g_count{0};
++    std::atomic<uint32_t> g_vibration[kPlayers]; // small motor << 8 | large motor
++
++    // DRA2_VIBRATION=0 (or "off") keeps the motors still.
++    bool vibrationEnabled()
++    {
++        static const bool enabled = []
++        {
++            const char *value = std::getenv("DRA2_VIBRATION");
++            return !value || (std::strcmp(value, "0") != 0 && std::strcmp(value, "off") != 0);
++        }();
++        return enabled;
++    }
++
++    uint8_t stickByte(float value)
++    {
++        return static_cast<uint8_t>(std::lround((std::clamp(value, -1.0f, 1.0f) + 1.0f) * 127.5f));
++    }
++
++    ps2pad::HostPad readController(GCExtendedGamepad *gamepad)
++    {
++        ps2pad::HostPad pad;
++        const auto hold = [&pad](GCControllerButtonInput *button, uint16_t mask)
++        {
++            if (button.isPressed)
++                pad.pressed |= mask;
++        };
++        hold(gamepad.dpad.up, kUp);
++        hold(gamepad.dpad.down, kDown);
++        hold(gamepad.dpad.left, kLeft);
++        hold(gamepad.dpad.right, kRight);
++        // A/B/X/Y are named after their places: bottom, right, left, top.
++        hold(gamepad.buttonA, kCross);
++        hold(gamepad.buttonB, kCircle);
++        hold(gamepad.buttonX, kSquare);
++        hold(gamepad.buttonY, kTriangle);
++        hold(gamepad.leftShoulder, kL1);
++        hold(gamepad.rightShoulder, kR1);
++        hold(gamepad.leftTrigger, kL2);
++        hold(gamepad.rightTrigger, kR2);
++        hold(gamepad.leftThumbstickButton, kL3);
++        hold(gamepad.rightThumbstickButton, kR3);
++        hold(gamepad.buttonMenu, kStart);
++        hold(gamepad.buttonOptions, kSelect);
++        // The touchpad click is a second Select, as the small buttons are easy to miss.
++        if ([gamepad isKindOfClass:[GCDualSenseGamepad class]])
++            hold(((GCDualSenseGamepad *)gamepad).touchpadButton, kSelect);
++        else if ([gamepad isKindOfClass:[GCDualShockGamepad class]])
++            hold(((GCDualShockGamepad *)gamepad).touchpadButton, kSelect);
++        // The PS2 counts the vertical axis downwards.
++        pad.lx = stickByte(gamepad.leftThumbstick.xAxis.value);
++        pad.ly = stickByte(-gamepad.leftThumbstick.yAxis.value);
++        pad.rx = stickByte(gamepad.rightThumbstick.xAxis.value);
++        pad.ry = stickByte(-gamepad.rightThumbstick.yAxis.value);
++        return pad;
++    }
++
++    void assign(int player, GCController *controller)
++    {
++        Slot &slot = g_slots[player];
++        slot.controller = controller;
++        controller.playerIndex = static_cast<GCControllerPlayerIndex>(player);
++        // Otherwise macOS takes these for screenshots and Launchpad.
++        controller.extendedGamepad.buttonOptions.preferredSystemGestureState = GCSystemGestureStateDisabled;
++        controller.extendedGamepad.buttonMenu.preferredSystemGestureState = GCSystemGestureStateDisabled;
++        if (GCDeviceHaptics *haptics = controller.haptics)
++        {
++            slot.large = [[PS2Motor alloc] initWithHaptics:haptics locality:GCHapticsLocalityLeftHandle sharpness:0.2f];
++            slot.small = [[PS2Motor alloc] initWithHaptics:haptics locality:GCHapticsLocalityRightHandle sharpness:1.0f];
++        }
++        g_vibration[player] = 0u;
++        std::fprintf(stderr, "[pad] player %d: %s (%s)%s\n", player + 1,
++                     controller.vendorName.UTF8String ?: "controller", controller.productCategory.UTF8String ?: "?",
++                     slot.large ? ", vibration" : "");
++    }
++
++    void release(int player)
++    {
++        Slot &slot = g_slots[player];
++        [slot.large setStrength:0.0f];
++        [slot.small setStrength:0.0f];
++        slot = Slot{};
++        std::fprintf(stderr, "[pad] player %d: disconnected\n", player + 1);
++    }
++}
++
++namespace ps2pad
++{
++    void update(bool focused)
++    {
++        @autoreleasepool
++        {
++            NSArray<GCController *> *controllers = [GCController controllers];
++            for (int player = 0; player < kPlayers; ++player)
++            {
++                if (g_slots[player].controller && ![controllers containsObject:g_slots[player].controller])
++                    release(player);
++            }
++            for (GCController *controller in controllers)
++            {
++                bool known = false;
++                for (const Slot &slot : g_slots)
++                    known = known || slot.controller == controller;
++                if (known || !controller.extendedGamepad) // remotes and the like
++                    continue;
++                for (int player = 0; player < kPlayers; ++player)
++                {
++                    if (!g_slots[player].controller)
++                    {
++                        assign(player, controller);
++                        break;
++                    }
++                }
++            }
++
++            int count = 0;
++            for (int player = 0; player < kPlayers; ++player)
++            {
++                const Slot &slot = g_slots[player];
++                const bool present = slot.controller != nil;
++                HostPad pad;
++                if (present && focused)
++                    pad = readController(slot.controller.extendedGamepad);
++                count += present ? 1 : 0;
++
++                const uint32_t vibration = focused && vibrationEnabled() ? g_vibration[player].load() : 0u;
++                [slot.large setStrength:static_cast<float>(vibration & 0xFFu) / 255.0f];
++                [slot.small setStrength:(vibration >> 8) ? 0.6f : 0.0f];
++
++                const std::lock_guard<std::mutex> lock(g_mutex);
++                g_pads[player] = pad;
++                g_connected[player] = present;
++            }
++            g_count = count;
++        }
++    }
++
++    void shutdown()
++    {
++        for (int player = 0; player < kPlayers; ++player)
++        {
++            g_vibration[player] = 0u;
++            [g_slots[player].large setStrength:0.0f];
++            [g_slots[player].small setStrength:0.0f];
++        }
++    }
++
++    bool read(int player, HostPad &pad)
++    {
++        if (player < 0 || player >= kPlayers)
++            return false;
++        const std::lock_guard<std::mutex> lock(g_mutex);
++        if (!g_connected[player])
++            return false;
++        pad = g_pads[player];
++        return true;
++    }
++
++    bool connected(int player)
++    {
++        HostPad pad;
++        return read(player, pad);
++    }
++
++    bool available()
++    {
++        return g_count.load() > 0;
++    }
++
++    void setVibration(int player, uint8_t smallMotor, uint8_t largeMotor)
++    {
++        if (player >= 0 && player < kPlayers)
++            g_vibration[player] = (smallMotor ? 0x100u : 0u) | largeMotor;
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index c474d2b..cc31f8f 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_pad.h"
++#include "runtime/ps2_gamepad.h"
+ #include "ps2_host_backend.h"
+ #include <cstring>
+ #include <chrono>
+@@ -68,6 +69,25 @@ namespace
+             }
+         }
+     };
++
++    // DRA2_TRACE_PAD=1 prints what the game is told each time it changes.
++    void reportChanges(int port, const uint8_t *data)
++    {
++        static const bool enabled = std::getenv("DRA2_TRACE_PAD") != nullptr;
++        static uint8_t last[2][6] = {{0xFF, 0xFF, 0x80, 0x80, 0x80, 0x80}, {0xFF, 0xFF, 0x80, 0x80, 0x80, 0x80}};
++        if (!enabled || port < 0 || port > 1 || std::memcmp(last[port], data + 2, 6) == 0)
++            return;
++        std::memcpy(last[port], data + 2, 6);
++        std::fprintf(stderr, "[pad] port %d buttons=%04X left=%u,%u right=%u,%u\n", port,
++                     static_cast<unsigned>(~(data[2] | (data[3] << 8))) & 0xFFFFu, data[6], data[7], data[4], data[5]);
++    }
++}
++
++bool ps2PadPortConnected(int port)
++{
++    if (port == 0) // the keyboard is always there
++        return true;
++    return ps2pad::connected(port) || (!ps2pad::available() && IsGamepadAvailable(port));
+ }
+ 
+ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+@@ -84,11 +104,20 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+ 
+     uint16_t btns = 0xFFFFu;
+     const int kGamepad = port;
+-    const bool useGamepad = IsGamepadAvailable(kGamepad);
++    const bool useGamepad = !ps2pad::available() && IsGamepadAvailable(kGamepad);
+     auto clearBit = [&btns](uint16_t mask)
+     { btns &= ~mask; };
+ 
+-    if (useGamepad)
++    ps2pad::HostPad host;
++    if (ps2pad::read(port, host))
++    {
++        clearBit(host.pressed);
++        data[4] = host.rx;
++        data[5] = host.ry;
++        data[6] = host.lx;
++        data[7] = host.ly;
++    }
++    else if (useGamepad)
+     {
+         if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
+             clearBit(PAD_UP);
+@@ -172,5 +201,6 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
+     static PadTrace trace;
+     if (port == 0)
+         trace.apply(data);
++    reportChanges(port, data);
+     return true;
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 3b04970..6b73be9 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -16,6 +16,7 @@
+ #include "Kernel/Stubs/MPEG.h"
+ #include "ps2_host_backend.h"
+ #include "runtime/ps2_host_display.h"
++#include "runtime/ps2_gamepad.h"
+ #include "runtime/ps2_spu2_stream.h"
+ #include "ps2_iop_host.h"
+ #include "ps2x/iop/iop_subsystem.h"
+@@ -2550,6 +2551,7 @@ void PS2Runtime::run()
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+         }
+         EndDrawing();
++        ps2pad::update(IsWindowFocused());
+ 
+         if (WindowShouldClose())
+         {
+@@ -2570,6 +2572,7 @@ void PS2Runtime::run()
+         m_debugUiShutdownCallback(*this, m_debugUiUserData);
+         m_debugUiInitialized = false;
+     }
++    ps2pad::shutdown();
+     UnloadTexture(frameTex);
+     CloseWindow();
+ 
+-- 
+2.54.0 (Apple Git-157)
+

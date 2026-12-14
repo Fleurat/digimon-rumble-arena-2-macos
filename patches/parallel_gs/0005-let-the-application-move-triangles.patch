@@ -1,0 +1,50 @@
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -2544,6 +2544,9 @@
+ 			pos[i] = vertex_queue.pos[2 - i];
+ 			attr[i] = vertex_queue.attr[2 - i];
+ 		}
++
++		if (primitive_hook)
++			primitive_hook->adjust_triangle(prim.desc, ctx.tex0.desc, ctx.alpha.desc, attr, pos);
+ 	}
+ 
+ 	ivec2 lo_pos = muglm::min(pos[0].pos, pos[1].pos);
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -269,6 +269,17 @@
+ 	virtual Vulkan::ImageHandle replace(const TEX0Bits &tex0, const TEXABits &texa) = 0;
+ };
+ 
++// Lets the application move a triangle before it is drawn, for per-game fixes
++// such as stretching a backdrop on a wider screen. Positions are in 1/16 pixel,
++// after XYOFFSET. Called from the thread which feeds the GS.
++class PrimitiveHook
++{
++public:
++	virtual ~PrimitiveHook() = default;
++	virtual void adjust_triangle(const PRIMBits &prim, const TEX0Bits &tex0, const ALPHABits &alpha,
++	                             const VertexAttribute (&attr)[3], VertexPosition (&pos)[3]) = 0;
++};
++
+ class GSInterface final
+ {
+ public:
+@@ -280,6 +291,7 @@
+ 	void set_debug_mode(const DebugMode &mode);
+ 	void set_hacks(const Hacks &hacks);
+ 	void set_texture_replacer(TextureReplacer *replacer_) { replacer = replacer_; }
++	void set_primitive_hook(PrimitiveHook *hook) { primitive_hook = hook; }
+ 
+ 	// Optional interface if application wants to listen for these IRQ related events.
+ 	void set_signal_interface(SignalInterface *iface);
+@@ -346,6 +358,7 @@
+ 	DebugMode debug_mode;
+ 	Hacks hacks;
+ 	TextureReplacer *replacer = nullptr;
++	PrimitiveHook *primitive_hook = nullptr;
+ 
+ 	std::vector<uint32_t> sync_host_vram_blocks;
+ 	std::vector<uint32_t> sync_vram_host_pages;
