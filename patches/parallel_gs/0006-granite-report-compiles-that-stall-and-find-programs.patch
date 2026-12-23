@@ -1,0 +1,61 @@
+diff --git a/vulkan/command_buffer.cpp b/vulkan/command_buffer.cpp
+index 9f2534d..a43c1cb 100644
+--- a/vulkan/command_buffer.cpp
++++ b/vulkan/command_buffer.cpp
+@@ -1020,6 +1020,15 @@ void CommandBuffer::end_render_pass()
+ 	begin_compute();
+ }
+ 
++static CommandBuffer::SyncCompileHook sync_compile_hook;
++static void *sync_compile_userdata;
++
++void CommandBuffer::set_sync_compile_hook(SyncCompileHook hook, void *userdata)
++{
++	sync_compile_hook = hook;
++	sync_compile_userdata = userdata;
++}
++
+ static void log_compile_time(const char *tag, Hash hash,
+                              int64_t time_ns, VkResult result,
+                              CommandBuffer::CompileMode mode)
+@@ -1199,6 +1208,8 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
+ 	VkResult vr = device->pipeline_binary_cache.create_pipeline(&info, compile.cache, &compute_pipeline);
+ 	auto end_ts = Util::get_current_time_nsecs();
+ 	log_compile_time("compute", compile.hash, end_ts - start_ts, vr, mode);
++	if (mode == CompileMode::Sync && vr == VK_SUCCESS && sync_compile_hook)
++		sync_compile_hook(sync_compile_userdata, compile);
+ 
+ 	if (vr != VK_SUCCESS || compute_pipeline == VK_NULL_HANDLE)
+ 	{
+diff --git a/vulkan/command_buffer.hpp b/vulkan/command_buffer.hpp
+index 4c631f9..e584afb 100644
+--- a/vulkan/command_buffer.hpp
++++ b/vulkan/command_buffer.hpp
+@@ -860,6 +860,10 @@ public:
+ 	};
+ 	static Pipeline build_graphics_pipeline(Device *device, const DeferredPipelineCompile &compile, CompileMode mode);
+ 	static Pipeline build_compute_pipeline(Device *device, const DeferredPipelineCompile &compile, CompileMode mode);
++	// Called after a compute pipeline had to be compiled on the thread that needs it
++	// (a stall), so that the application can compile it ahead of time next run.
++	using SyncCompileHook = void (*)(void *userdata, const DeferredPipelineCompile &compile);
++	static void set_sync_compile_hook(SyncCompileHook hook, void *userdata);
+ 	bool flush_pipeline_state_without_blocking();
+ 
+ 	VkPipeline get_current_compute_pipeline();
+diff --git a/vulkan/device.hpp b/vulkan/device.hpp
+index a17385e..5de419a 100644
+--- a/vulkan/device.hpp
++++ b/vulkan/device.hpp
+@@ -312,6 +312,12 @@ public:
+ 	void register_time_interval(std::string tid, QueryPoolHandle start_ts, QueryPoolHandle end_ts,
+ 	                            const std::string &tag, uint64_t counter = 0);
+ 
++	// A program requested before, by its hash, or nullptr.
++	Program *find_program(Util::Hash hash)
++	{
++		return programs.find(hash);
++	}
++
+ 	// Request shaders and programs. These objects are owned by the Device.
+ 	Shader *request_shader(const uint32_t *code, size_t size, const ResourceLayout *layout = nullptr);
+ 	Shader *request_shader_by_hash(Util::Hash hash);

@@ -7,6 +7,7 @@
 // Sinais SIGNAL/FINISH seguem gerados pelo frontend CPU; o sink não os duplica.
 #include "dra2_parallel_gs.h"
 #include "dra2_hd_textures.h"
+#include "dra2_shader_list.h"
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ps2_host_display.h"
@@ -134,12 +135,14 @@ public:
             // cópias voltam à resolução nativa.
             opts.super_sampled_textures = true;
         }
+        m_shaders.watch();
         if (!m_gpu.init(&m_device, opts))
         {
             std::fprintf(stderr, "[dra2-gs] paraLLEl-GS sem requisitos; sink desligado\n");
             m_failed = true;
             return false;
         }
+        m_shaders.compile(m_device, std::getenv("DRA2_SHADER_LIST"));
         m_gpu.set_primitive_hook(&m_backdrop);
         if (resolutionScale() > 1)
         {
@@ -746,6 +749,7 @@ private:
     Vulkan::Device m_device;
     std::unique_ptr<Dra2HdTextures> m_textures;
     PauseBackdrop m_backdrop;
+    Dra2ShaderList m_shaders;
     ParallelGS::GSInterface m_gpu;
     bool m_ready = false, m_failed = false;
     std::recursive_mutex m_mutex;
@@ -768,6 +772,12 @@ bool installIfRequested(PS2Runtime &runtime)
     const bool present = backend && !std::strcmp(backend, "gpu-present");
     if (!present && (!backend || std::strcmp(backend, "gpu-shadow")))
         return false;
+    // O paraLLEl-GS compilaria 3736 variantes de shader em segundo plano: com
+    // o cache do sistema vazio isso ocupa 5 núcleos por mais de dois minutos,
+    // e o jogo ainda para nas que não ficaram prontas. Em vez disso, compilar
+    // antes as que o jogo usa (ver dra2_shader_list.h). Definido aqui, antes
+    // das threads, porque setenv não pode correr junto com getenv.
+    setenv("PGS_SKIP_COMPILATION_TASKS", "1", 0);
     static ShadowSink sink(runtime, present);
     g_sink = &sink;
     runtime.gs().setGifSink(&sink);

@@ -1,0 +1,48 @@
+From 82fe008b2ec518b2a406a32459558e7c5b7e8681 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:12:20 +0100
+Subject: [PATCH 55/56] ps2xRuntime: present each guest frame once, at its
+ vblank
+
+---
+ ps2xRuntime/src/lib/ps2_runtime.cpp | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index b3f4238..0aed243 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -806,7 +806,7 @@ bool PS2Runtime::initialize(const char *title)
+             ps2display::initializeHeadless();
+             return true;
+         }
+-        SetTargetFPS(60);
++        // No frame limiter: the main loop presents at the guest's vblank.
+         ps2display::initialize();
+         if (m_debugUiInitCallback)
+         {
+@@ -2575,6 +2575,21 @@ void PS2Runtime::run()
+             std::this_thread::sleep_until(nextFrame);
+             continue;
+         }
++        // Present each guest frame once, when its vblank arrives. A 60 Hz timer
++        // of our own drifts against the vblank clock, and then about one frame
++        // in ten is shown twice or not at all. The deadline keeps the window
++        // responsive if the guest stops.
++        {
++            static uint64_t s_shownTick = std::numeric_limits<uint64_t>::max();
++            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
++            uint64_t tick = eeScheduler().currentVSyncTick();
++            while (tick == s_shownTick && !isStopRequested() && std::chrono::steady_clock::now() < deadline)
++            {
++                std::this_thread::sleep_for(std::chrono::microseconds(500));
++                tick = eeScheduler().currentVSyncTick();
++            }
++            s_shownTick = tick;
++        }
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
+-- 
+2.54.0 (Apple Git-157)
+

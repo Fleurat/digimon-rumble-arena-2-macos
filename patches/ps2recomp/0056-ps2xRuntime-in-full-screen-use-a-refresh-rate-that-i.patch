@@ -1,0 +1,183 @@
+From a548bee05289a26bd7650cefa0e6e1d38610d355 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:16:54 +0100
+Subject: [PATCH] ps2xRuntime: in full screen, use a refresh rate that is a
+ multiple of 60 Hz
+
+---
+ ps2xRuntime/CMakeLists.txt               |   1 +
+ ps2xRuntime/src/lib/ps2_host_display.cpp | 132 +++++++++++++++++++++++
+ 2 files changed, 133 insertions(+)
+
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 1458ef6..8c0f857 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -409,6 +409,7 @@ if(APPLE)
+     target_sources(ps2_runtime PRIVATE src/lib/ps2_gamepad_apple.mm)
+     target_link_libraries(ps2_runtime PUBLIC
+         "-framework Foundation" "-framework GameController" "-framework CoreHaptics"
++        "-framework CoreGraphics"
+     )
+ endif()
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_host_display.cpp b/ps2xRuntime/src/lib/ps2_host_display.cpp
+index e87ca35..592aedb 100644
+--- a/ps2xRuntime/src/lib/ps2_host_display.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_display.cpp
+@@ -9,6 +9,7 @@
+ #include <string>
+ 
+ #if defined(__APPLE__)
++#include <CoreGraphics/CoreGraphics.h>
+ #include <objc/message.h>
+ #include <objc/runtime.h>
+ #endif
+@@ -132,6 +133,134 @@ namespace
+ #endif
+     }
+ 
++#if defined(__APPLE__)
++    // The guest draws 60 pictures a second. On a display refreshing at a rate
++    // that is not a multiple of 60 (100 Hz, say) some stay up for one refresh
++    // and some for two, which reads as stutter. In full screen, ask for a rate
++    // that is one, for this program only: macOS puts the old rate back when it
++    // ends. DRA2_REFRESH=keep leaves the display alone, DRA2_REFRESH=report
++    // only says what would be changed.
++    CGDirectDisplayID g_checkedDisplay = kCGNullDirectDisplay;
++    CGDirectDisplayID g_switchedDisplay = kCGNullDirectDisplay;
++    CGDisplayModeRef g_previousMode = nullptr;
++
++    bool evenWith60(double rate)
++    {
++        const double ratio = rate / 60.0;
++        return ratio > 0.5 && std::abs(ratio - std::round(ratio)) < 0.01;
++    }
++
++    bool setDisplayMode(CGDirectDisplayID display, CGDisplayModeRef mode)
++    {
++        CGDisplayConfigRef config = nullptr;
++        if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess)
++            return false;
++        CGConfigureDisplayWithDisplayMode(config, display, mode, nullptr);
++        return CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
++    }
++
++    void restoreRefreshRate()
++    {
++        g_checkedDisplay = kCGNullDirectDisplay;
++        if (g_switchedDisplay == kCGNullDirectDisplay)
++            return;
++        setDisplayMode(g_switchedDisplay, g_previousMode);
++        std::fprintf(stderr, "[display] back to %.0f Hz\n", CGDisplayModeGetRefreshRate(g_previousMode));
++        CGDisplayModeRelease(g_previousMode);
++        g_previousMode = nullptr;
++        g_switchedDisplay = kCGNullDirectDisplay;
++    }
++
++    // The mode of the same size whose refresh rate is the highest multiple of 60.
++    CGDisplayModeRef findEvenMode(CGDirectDisplayID display, CGDisplayModeRef current)
++    {
++        const void *key = kCGDisplayShowDuplicateLowResolutionModes;
++        const void *value = kCFBooleanTrue;
++        CFDictionaryRef options = CFDictionaryCreate(nullptr, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks,
++                                                     &kCFTypeDictionaryValueCallBacks);
++        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, options);
++        CFRelease(options);
++        CGDisplayModeRef best = nullptr;
++        for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++)
++        {
++            auto mode = static_cast<CGDisplayModeRef>(const_cast<void *>(CFArrayGetValueAtIndex(modes, i)));
++            if (CGDisplayModeGetPixelWidth(mode) != CGDisplayModeGetPixelWidth(current) ||
++                CGDisplayModeGetPixelHeight(mode) != CGDisplayModeGetPixelHeight(current) ||
++                CGDisplayModeGetWidth(mode) != CGDisplayModeGetWidth(current) ||
++                CGDisplayModeGetHeight(mode) != CGDisplayModeGetHeight(current) ||
++                !CGDisplayModeIsUsableForDesktopGUI(mode) || !evenWith60(CGDisplayModeGetRefreshRate(mode)))
++                continue;
++            if (!best || CGDisplayModeGetRefreshRate(mode) > CGDisplayModeGetRefreshRate(best))
++                best = mode;
++        }
++        if (best)
++            CGDisplayModeRetain(best);
++        if (modes)
++            CFRelease(modes);
++        return best;
++    }
++
++    // Checked once a second, and only acted on the second time in a row that the
++    // window is in full screen, when its animation is over.
++    void matchRefreshRate()
++    {
++        static const std::string setting = [] {
++            const char *value = std::getenv("DRA2_REFRESH");
++            return std::string(value ? value : "");
++        }();
++        static double nextCheck = 1.0;
++        static int checksInFullscreen = 0;
++        if (setting == "keep" || GetTime() < nextCheck)
++            return;
++        nextCheck = GetTime() + 1.0;
++
++        constexpr unsigned long kStyleMaskFullScreen = 1ul << 14;
++        const bool report = setting == "report";
++        id window = static_cast<id>(GetWindowHandle());
++        if (!report && !(ask<unsigned long>(window, "styleMask") & kStyleMaskFullScreen))
++        {
++            checksInFullscreen = 0;
++            restoreRefreshRate();
++            return;
++        }
++        if (!report && ++checksInFullscreen < 2)
++            return;
++        id screen = ask<id>(window, "screen");
++        if (!screen)
++            return;
++        id number = reinterpret_cast<id (*)(id, SEL, const void *)>(objc_msgSend)(
++            ask<id>(screen, "deviceDescription"), sel_registerName("objectForKey:"), CFSTR("NSScreenNumber"));
++        const CGDirectDisplayID display = ask<unsigned int>(number, "unsignedIntValue");
++        if (display == g_checkedDisplay)
++            return;
++        restoreRefreshRate(); // the window moved to another display
++        g_checkedDisplay = display;
++
++        CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
++        if (!current)
++            return;
++        const double rate = CGDisplayModeGetRefreshRate(current);
++        CGDisplayModeRef even = rate > 0.0 && !evenWith60(rate) ? findEvenMode(display, current) : nullptr;
++        if (!even)
++        {
++            std::fprintf(stderr, "[display] %.0f Hz, not changed\n", rate);
++        }
++        else if (report)
++        {
++            std::fprintf(stderr, "[display] would change %.0f Hz to %.0f Hz\n", rate, CGDisplayModeGetRefreshRate(even));
++        }
++        else if (setDisplayMode(display, even))
++        {
++            std::fprintf(stderr, "[display] %.0f Hz -> %.0f Hz while full screen\n", rate, CGDisplayModeGetRefreshRate(even));
++            g_switchedDisplay = display;
++            g_previousMode = CGDisplayModeRetain(current);
++        }
++        if (even)
++            CGDisplayModeRelease(even);
++        CGDisplayModeRelease(current);
++    }
++#endif
++
+     // Cmd+F or F11. macOS loses key releases while the full screen animation
+     // runs, so the key still counts as held and its next press arrives as a
+     // repeat: take that too, but not while the last animation may still run.
+@@ -294,6 +423,9 @@ namespace ps2display
+     void update()
+     {
+         enterRequestedFullscreen();
++#if defined(__APPLE__)
++        matchRefreshRate();
++#endif
+ 
+         const bool command = IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
+         const bool control = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+-- 
+2.54.0 (Apple Git-157)
+

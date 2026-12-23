@@ -129,7 +129,8 @@ if(DRA2_ENABLE_PARALLEL_GS)
     set(GRANITE_AUDIO OFF CACHE BOOL "" FORCE)
     add_subdirectory("${DRA2_PARALLEL_GS_SOURCE}" parallel-gs EXCLUDE_FROM_ALL)
     target_sources(dra2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs/dra2_parallel_gs.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs/dra2_hd_textures.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs/dra2_hd_textures.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/parallel_gs/dra2_shader_list.cpp")
     # xxhash.h (0.8.3, https://github.com/Cyan4973/xxHash): nomes das texturas HD.
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/xxhash/xxhash.h")
         message(FATAL_ERROR "Falta external/xxhash/xxhash.h (ver docs/macos.md)")

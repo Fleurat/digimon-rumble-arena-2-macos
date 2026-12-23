@@ -42,6 +42,7 @@ file.
 | aspect | `DRA2_ASPECT` | `auto`, `4:3`, `16:10`, `16:9`, `21:9`, `32:9`, `W:H` |
 | resolution | `DRA2_RESOLUTION` | `1x`, `2x`, `4x` |
 | window | `DRA2_WINDOW` | `fullscreen`, `720p`, `1080p`, `1440p`, `4k`, `WxH` |
+| refresh | `DRA2_REFRESH` | `auto`, `keep` (see "Smooth motion"; `report` only logs) |
 | hud | `DRA2_HUD` | `keep`, `stretched` |
 | textures | `DRA2_TEXTURES` | `full`, `original` (2x and 4x only) |
 | hd_textures | `DRA2_HD_TEXTURES` | `on`, `off` (2x and 4x only). The variable holds the pack's folder, or `off` |
@@ -71,6 +72,29 @@ wide enough up to about 1.6 times 4:3: at 21:9 and 32:9 a bright strip was left
 at each side. The renderer stretches that one draw to the edges of the picture
 (`runtime/parallel_gs/dra2_parallel_gs.cpp`, through `patches/parallel_gs/0005`);
 4:3 to 16:9 are left as they were.
+
+## Smooth motion
+
+Three things made play stutter, each with its own fix:
+
+- Shaders were compiled when first used, in the middle of a frame: 0.1 to 0.25 s
+  each with an empty system cache (first run after a macOS update or a new
+  build). paraLLEl-GS also precompiles 3736 variants in the background, which
+  kept 5 cores busy for over two minutes then. Now that precompile is off, and
+  the shaders the game really uses are compiled together before it starts
+  (`runtime/parallel_gs/dra2_shader_list.cpp`, through
+  `patches/parallel_gs/0006`). A built-in list covers what test runs used; a new
+  one is added to `.cache/shaders.txt` (`DRA2_SHADER_LIST`) and compiled at
+  start from then on.
+- The screen loop ran on its own 60 Hz timer, beside the game's: about one frame
+  in ten was shown twice or not at all. It now shows each game frame once, when
+  it is ready (`patches/ps2recomp/0055`).
+- A 100 Hz or 144 Hz monitor cannot show 60 frames a second evenly. In full
+  screen the game asks macOS for 60 or 120 Hz at the same resolution
+  (`patches/ps2recomp/0056`); the change is for this program only, so the old
+  rate comes back
+  [when it ends](https://developer.apple.com/documentation/coregraphics/cgconfigureoption),
+  and also on leaving full screen. `refresh = keep` turns this off.
 
 ## Picture quality
 
@@ -197,6 +221,8 @@ pack stays off; the shimmer itself was not tried).
 - `patches/ps2recomp/0054`: `DRA2_HEADLESS=1` runs with no window, so that
   tests can run while the display is locked or asleep; frames are saved with
   `DRA2_SCREENSHOT_DIR`.
+- `patches/ps2recomp/0055`, `0056` and `patches/parallel_gs/0006`: stutter (see
+  "Smooth motion").
 - `runtime/overrides/dra2_overrides.cpp`: the screen could freeze at random. A
   DMA wait loop that was interrupted resumed at an address with no translated
   entry, which ended the game's main thread. All four such loops are covered.
@@ -239,7 +265,8 @@ Follow the commands in `CLAUDE.md`, with these differences.
 - No `-march` or `mold` flags. Add `-DPS2X_ENABLE_FFMPEG=OFF
   -DPS2X_ENABLE_DEBUG_UI=OFF`.
 - Graphics-card renderer: fetch paraLLEl-GS as `tools/build_gs_replay.sh` does,
-  apply `patches/parallel_gs/0001` inside `.cache/parallel-gs-source/Granite`,
+  apply `patches/parallel_gs/0001` and `0006` inside
+  `.cache/parallel-gs-source/Granite`,
   and `0002` to `0005` inside `.cache/parallel-gs-source`, put
   [`xxhash.h`](https://github.com/Cyan4973/xxHash) 0.8.3 in `external/xxhash/`
   (the build stops without it), and add `-DDRA2_ENABLE_PARALLEL_GS=ON`. (`build_gs_replay.sh` itself refuses a

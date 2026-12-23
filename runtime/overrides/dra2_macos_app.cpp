@@ -122,6 +122,7 @@ namespace
         use("DRA2_ASPECT", "aspect", "auto");
         use("DRA2_RESOLUTION", "resolution", "2x");
         use("DRA2_WINDOW", "window", "fullscreen");
+        use("DRA2_REFRESH", "refresh", "auto");
         use("DRA2_HUD", "hud", "keep");
         use("DRA2_FILTER", "filter", "sharp");
         use("DRA2_TEXTURES", "textures", "full");
@@ -146,6 +147,7 @@ namespace
         mkdir(cache.c_str(), 0755);
         mkdir((cache + "/vu-images").c_str(), 0755);
         setenv("DRA2_VU_DUMP_DIR", (cache + "/vu-images").c_str(), 0);
+        setenv("DRA2_SHADER_LIST", (cache + "/shaders.txt").c_str(), 0);
         setenv("DRA2_GS_BACKEND", "gpu-present", 0);
         setenv("GRANITE_VULKAN_LIBRARY", "/opt/homebrew/lib/libvulkan.1.dylib", 0);
 
