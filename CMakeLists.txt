@@ -141,6 +141,29 @@ if(DRA2_ENABLE_PARALLEL_GS)
     target_compile_definitions(dra2 PRIVATE DRA2_HAS_PARALLEL_GS=1)
 endif()
 
+# Otimização guiada por perfil (PGO, só Clang): "generate" grava contadores
+# enquanto o jogo roda; "use" recompila o código quente guiado por eles. O ciclo
+# inteiro está em tools/macos_pgo.sh; sem DRA2_PGO o build não muda.
+set(DRA2_PGO "" CACHE STRING "PGO do código quente: vazio, generate ou use")
+set(DRA2_PGO_PROFILE "${CMAKE_CURRENT_SOURCE_DIR}/.cache/pgo/dra2.profdata"
+    CACHE FILEPATH "Perfil usado com DRA2_PGO=use")
+if(DRA2_PGO)
+    if(DRA2_PGO STREQUAL "generate")
+        set(DRA2_PGO_FLAGS -fprofile-generate)
+        target_sources(dra2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tools/pgo_flush.cpp")
+    elseif(DRA2_PGO STREQUAL "use")
+        set(DRA2_PGO_FLAGS "-fprofile-use=${DRA2_PGO_PROFILE}")
+    else()
+        message(FATAL_ERROR "DRA2_PGO deve ser vazio, generate ou use")
+    endif()
+    foreach(target ps2_runtime ps2_iop dra2 parallel-gs granite-vulkan)
+        if(TARGET ${target})
+            target_compile_options(${target} PRIVATE ${DRA2_PGO_FLAGS})
+        endif()
+    endforeach()
+    target_link_options(dra2 PRIVATE ${DRA2_PGO_FLAGS})
+endif()
+
 if(PS2X_ENABLE_DEBUG_UI)
     target_sources(dra2 PRIVATE "${RT_DIR}/src/lib/ps2_debug_panel.cpp")
     target_link_libraries(dra2 PRIVATE rlImGui imgui)

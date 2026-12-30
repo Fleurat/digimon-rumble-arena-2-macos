@@ -1,0 +1,111 @@
+From 7d1be6f5253d9bd1144262fad9e9304cec505be9 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:27:58 +0100
+Subject: [PATCH 58/59] ps2xRuntime: DRA2_FRAME_STATS=1 prints frame rate, busy
+ time and hitches
+
+Every 300 vblanks: vblanks per second, the time the game thread works per frame (elapsed time minus the waits for the next vblank), the longest frame and how many took over 20 ms.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/Kernel/EeScheduler.cpp | 53 ++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index bd14cad..b184253 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
+@@ -55,6 +57,53 @@ namespace
+     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
+     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+ 
++    // DRA2_FRAME_STATS=1: every 300 frames, print the frame rate and how long the
++    // game thread needs for one frame (elapsed time minus the waiting for the
++    // next vblank). Above 16.7 ms it cannot hold 60 frames per second. Also the
++    // longest frame and how many took over 20 ms: short hitches hide in averages.
++    struct FrameStats
++    {
++        const bool enabled = std::getenv("DRA2_FRAME_STATS") != nullptr;
++        std::chrono::steady_clock::time_point start{};
++        std::chrono::steady_clock::duration waited{};
++        std::chrono::steady_clock::time_point last{};
++        std::chrono::steady_clock::duration longest{};
++        uint32_t slow = 0;
++        uint32_t frames = 0;
++
++        void vblank()
++        {
++            if (!enabled)
++                return;
++            const auto now = std::chrono::steady_clock::now();
++            if (start != std::chrono::steady_clock::time_point{})
++            {
++                longest = std::max(longest, now - last);
++                slow += now - last > std::chrono::milliseconds(20);
++            }
++            last = now;
++            if (start == std::chrono::steady_clock::time_point{})
++            {
++                start = now;
++                waited = {};
++                return;
++            }
++            if (++frames < 300u)
++                return;
++            const double total = std::chrono::duration<double, std::milli>(now - start).count();
++            const double idle = std::chrono::duration<double, std::milli>(waited).count();
++            std::fprintf(stderr, "[frames] %.1f fps, busy %.2f ms per frame, longest %.1f ms, %u over 20 ms\n",
++                         1000.0 * frames / total, (total - idle) / frames,
++                         std::chrono::duration<double, std::milli>(longest).count(), slow);
++            longest = {};
++            slow = 0;
++            start = now;
++            waited = {};
++            frames = 0;
++        }
++    };
++    FrameStats g_frameStats;
++
+     template <typename Map>
+     int allocatePositiveId(int &nextId, const Map &objects)
+     {
+@@ -1875,6 +1924,7 @@ void EeScheduler::processDueDeadlines()
+                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
+                                      { return !m_events.empty() ||
+                                               m_stopRequested.load(std::memory_order_acquire); });
++                g_frameStats.waited += std::chrono::steady_clock::now() - now;
+                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+                 {
+                     updateNextDeadline();
+@@ -1919,6 +1969,7 @@ void EeScheduler::processDueDeadlines()
+         {
+             if (scheduled.event.type == EeEventType::VBlankStart)
+             {
++                g_frameStats.vblank();
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                               scheduled.hostDeadline + kVBlankDuration,
+                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
+@@ -2109,9 +2160,11 @@ void EeScheduler::waitForEvent()
+         }
+     }
+ 
++    const auto waitStart = std::chrono::steady_clock::now();
+     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                                { return !m_events.empty() ||
+                                                         m_stopRequested.load(std::memory_order_acquire); });
++    g_frameStats.waited += std::chrono::steady_clock::now() - waitStart;
+     if (!signaled)
+     {
+         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
+-- 
+2.54.0 (Apple Git-157)
+

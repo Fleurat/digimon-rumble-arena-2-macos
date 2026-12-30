@@ -29,6 +29,7 @@ Tried on an M1 Max with macOS 27.2, Xcode's clang, Homebrew `cmake`, `ninja`,
 | Picture shapes (Cmd+0 to Cmd+5) | Work while playing |
 | Other arenas | Locked on a new save; not tried |
 | Video decoding (FFmpeg) | Turned off |
+| Four fighters on Lava Lake and in the boiler arena (2026-12-26) | 57-60 frames/s, mostly 60, in windowless runs of the profile-guided build; not yet judged in play |
 
 ## Picture and sound options
 
@@ -95,6 +96,23 @@ Three things made play stutter, each with its own fix:
   rate comes back
   [when it ends](https://developer.apple.com/documentation/coregraphics/cgconfigureoption),
   and also on leaving full screen. `refresh = keep` turns this off.
+
+The opposite fault was rushing: after a stretch the Mac could not keep up with,
+the overdue frames were delivered back to back and the game ran fast until it
+had caught up (up to 153 frames a second in the menus after a slow match). Late
+frames are now dropped: the frame schedule moves forward by whole frames, as
+[PCSX2's `VMManager::Internal::Throttle`](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/VMManager.cpp)
+does (`patches/ps2recomp/0057`). `DRA2_FRAME_STATS=1` prints, every 300 frames,
+the frame rate, how long one frame keeps the game thread busy, the longest frame
+and how many took over 20 ms (`0058`).
+
+Heavy matches were also slower than 60 frames a second (four fighters on Lava
+Lake or in the boiler arena: 17 to 21 ms of one core per frame). The HD texture
+copy of video memory is now filled with precomputed addresses (8-bit textures
+64 bytes at a time with NEON; checked against the renderer's own upload on random
+data), the game thread runs at user-interactive priority (`0060`), and the hot
+code can be built with profile guidance, see [Build](#build). With all of it,
+hidden runs of both stages hold 57-60 frames a second, mostly 60 (2026-12-26).
 
 ## Picture quality
 
@@ -272,6 +290,13 @@ Follow the commands in `CLAUDE.md`, with these differences.
   (the build stops without it), and add `-DDRA2_ENABLE_PARALLEL_GS=ON`. (`build_gs_replay.sh` itself refuses a
   paraLLEl-GS with local changes.)
 
+For full speed, then run `tools/macos_pgo.sh` (about 20 minutes). It builds the
+game instrumented, plays three matches by itself, hidden and muted with a copy
+of the save, and rebuilds it with what it recorded (Apple clang's
+[profile-guided optimisation](https://clang.llvm.org/docs/UsersManual.html#profile-guided-optimization)).
+Run it again after changing the runtime, the overrides or the VU1 program;
+`cmake -S . -B build -DDRA2_PGO=` goes back to a plain build.
+
 ## Native VU1 program
 
 After playing, if `.cache/vu-images/` holds a new `.bin`, translate all of them
@@ -311,3 +336,19 @@ project folder is moved or renamed while the app is somewhere else. macOS asks
 once for access to the Desktop folder, and may ask again after the app is
 remade. Its icon comes from `.cache/app-icon/AppIcon.icns` (game artwork, never
 in git).
+
+### Self-contained app (SD card or another drive)
+
+```bash
+tools/make_macos_portable_app.sh "/Volumes/CARD/Digimon Rumble Arena 2"
+```
+
+makes a folder with one app that holds everything it needs: the program, the
+disc image, the HD texture pack, MoltenVK (no Homebrew needed) and, from the
+extracted files, only `SLUS_210.67`, `SYSTEM.CNF` and `IOP/` (the game reads all
+other data from the disc image). Settings, saves and caches are kept next to it
+in `Digimon Rumble Arena 2 Data`, because writing inside an app would break its
+signature; keep the two together. Running the command again replaces the app and
+keeps those files. It needs an Apple Silicon Mac with the macOS version it was
+built on or later, and macOS may ask once for access to the drive. Never put it
+in git or share it: it holds the game's files.

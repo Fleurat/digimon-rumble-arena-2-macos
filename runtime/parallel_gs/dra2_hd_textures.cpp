@@ -1,4 +1,5 @@
 #include "dra2_hd_textures.h"
+#include "dra2_vram_upload.h"
 #include "gs_util.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -265,17 +266,20 @@ void Dra2HdTextures::upload(const BITBLTBUFBits &bitbltbuf, const TRXPOSBits &tr
     const uint32_t bp = bitbltbuf.DBP, bw = bitbltbuf.DBW, x = trxpos.DSAX, y = trxpos.DSAY;
     switch (psm)
     {
+#define PAGED(format) \
+    case format: dra2::uploadPaged<format>(m_vram.data(), data, bp, bw, x, y, width, height, kVramMask); break
+        PAGED(PSMCT32);
+        PAGED(PSMCT24);
+        PAGED(PSMCT16);
+        PAGED(PSMCT16S);
+        PAGED(PSMT8);
+        PAGED(PSMT4);
+        PAGED(PSMT8H);
+        PAGED(PSMT4HL);
+        PAGED(PSMT4HH);
+#undef PAGED
 #define UPLOAD(format) \
     case format: vram_upload<format>(m_vram.data(), data, bp, bw, x, y, width, height, kVramMask); break
-        UPLOAD(PSMCT32);
-        UPLOAD(PSMCT24);
-        UPLOAD(PSMCT16);
-        UPLOAD(PSMCT16S);
-        UPLOAD(PSMT8);
-        UPLOAD(PSMT4);
-        UPLOAD(PSMT8H);
-        UPLOAD(PSMT4HL);
-        UPLOAD(PSMT4HH);
         UPLOAD(PSMZ32);
         UPLOAD(PSMZ24);
         UPLOAD(PSMZ16);

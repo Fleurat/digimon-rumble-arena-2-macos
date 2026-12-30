@@ -1,0 +1,50 @@
+From fb5a0431523f13a9de4a8553fca571ad6ebf5742 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:27:58 +0100
+Subject: [PATCH 57/58] ps2xRuntime: drop whole frames when late instead of
+ replaying them
+
+After a heavy scene or a disc stall the overdue vblanks were delivered back to back, so the game fast-forwarded (up to 153 vblanks per second measured). Move the vblank host deadlines forward by whole periods, keeping the phase, as PCSX2's VMManager::Internal::Throttle does. Guest cycle deadlines and alarms are unchanged.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/Kernel/EeScheduler.cpp | 23 ++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index b964bd8..bd14cad 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1831,6 +1831,29 @@ void EeScheduler::processDueDeadlines()
+         {
+             std::unique_lock lock(m_eventMutex);
+             const auto now = std::chrono::steady_clock::now();
++            // A vblank that starts a frame or more late (a heavy scene, a disc
++            // stall): move the vblank schedule forward by whole frames, keeping
++            // its phase, instead of replaying them, or the game fast-forwards
++            // once the load goes away. Same rule as PCSX2's
++            // VMManager::Internal::Throttle. Only VBlankStart decides: VBlankEnd
++            // follows it by 0.5 ms and would drop a frame on every slow frame.
++            for (const ScheduledEvent &late : m_deadlines)
++            {
++                if (late.event.type != EeEventType::VBlankStart || late.deadlineCycle > m_eeCycle ||
++                    now - late.hostDeadline < kVBlankPeriod)
++                {
++                    continue;
++                }
++                const auto skipped = kVBlankPeriod * ((now - late.hostDeadline) / kVBlankPeriod);
++                for (ScheduledEvent &item : m_deadlines)
++                {
++                    if (item.event.type == EeEventType::VBlankStart || item.event.type == EeEventType::VBlankEnd)
++                    {
++                        item.hostDeadline += skipped;
++                    }
++                }
++                break;
++            }
+             for (const ScheduledEvent &item : m_deadlines)
+             {
+                 if (item.deadlineCycle <= m_eeCycle &&
+-- 
+2.54.0 (Apple Git-157)
+

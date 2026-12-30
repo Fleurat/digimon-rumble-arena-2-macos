@@ -1,0 +1,29 @@
+From 23a9da997888289a8f216f4330550f721c8ca860 Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:03:52 +0100
+Subject: [PATCH 59/59] ps2xRuntime: read PS2X_VU_CAPTURE once, not on every
+ VU1 run
+
+getenv ran for each microprogram start, about 0.5% of the game thread in a match.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 2936e78..8583ca3 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1905,7 +1905,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+ {
+     ps2perf::Scope perfScope(ps2perf::VU);
+     static unsigned captures = 0;
+-    const char *capturePrefix = std::getenv("PS2X_VU_CAPTURE");
++    static const char *const capturePrefix = std::getenv("PS2X_VU_CAPTURE");
+     std::unique_ptr<VU1Interpreter> captured;
+     std::vector<uint8_t> inputCode, inputData;
+     if (capturePrefix && !vuReplaySink && m_unit == Unit::VU1 && captures < 16)
+-- 
+2.54.0 (Apple Git-157)
+

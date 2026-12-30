@@ -1,0 +1,42 @@
+From 0fda62297dda2722582f40b77610a21f948c9f1c Mon Sep 17 00:00:00 2001
+From: Fleurat <116574462+Fleurat@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:10:53 +0100
+Subject: [PATCH] ps2xRuntime: run the game thread at user-interactive QoS on
+ macOS
+
+It has to finish a frame every 16.7 ms; other programs' background work should not take its core. pthread_set_qos_class_self_np: https://developer.apple.com/documentation/apple-silicon/tuning-your-code-s-performance-for-apple-silicon
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/ps2_runtime.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 0aed243..e14353b 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -20,6 +20,9 @@
+ #include "runtime/ps2_spu2_stream.h"
+ #include "ps2_iop_host.h"
+ #include "ps2x/iop/iop_subsystem.h"
++#if defined(__APPLE__)
++#include <pthread/qos.h>
++#endif
+ 
+ #include <iostream>
+ #include <stdexcept>
+@@ -2459,6 +2462,11 @@ void PS2Runtime::run()
+     std::thread gameThread([&]()
+                            {
+         ThreadNaming::SetCurrentThreadName("GameThread");
++#if defined(__APPLE__)
++        // The game thread must make every vblank: run it ahead of other
++        // programs' background work, on the performance cores.
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+         try
+         {
+             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
+-- 
+2.54.0 (Apple Git-157)
+
