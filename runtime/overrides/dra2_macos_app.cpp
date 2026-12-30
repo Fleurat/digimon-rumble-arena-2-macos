@@ -6,6 +6,11 @@
 // ele faz o que o "Play DRA2.command" faz (settings.txt, imagem do disco,
 // .cache/play.log) e se executa de novo com o caminho do ELF. Fora de um .app,
 // ou com argumentos, nada muda. O app é montado por tools/make_macos_app.sh.
+//
+// O app portátil (tools/make_macos_portable_app.sh) leva dentro dele os
+// arquivos do jogo, a imagem do disco, as texturas HD e o MoltenVK. Ajustes,
+// saves e caches ficam em "Digimon Rumble Arena 2 Data", ao lado do app, porque
+// gravar dentro dele quebraria a assinatura.
 #if defined(__APPLE__)
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -72,21 +77,33 @@ namespace
         return settings;
     }
 
-    // A pasta que contém o app ou, se ele foi movido, a anotada no Info.plist.
-    std::string projectFolder()
+    // "…/Nome.app".
+    std::string bundleFolder()
     {
         char path[4096] = "";
-        CFBundleRef bundle = CFBundleGetMainBundle();
-        if (CFURLRef url = CFBundleCopyBundleURL(bundle))
+        if (CFURLRef url = CFBundleCopyBundleURL(CFBundleGetMainBundle()))
         {
             CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8 *>(path), sizeof(path));
             CFRelease(url);
         }
-        std::string folder(path);
-        folder.erase(std::min(folder.rfind('/'), folder.size()));
+        return path;
+    }
+
+    std::string parentFolder(std::string path)
+    {
+        path.erase(std::min(path.rfind('/'), path.size()));
+        return path;
+    }
+
+    // A pasta que contém o app ou, se ele foi movido, a anotada no Info.plist.
+    std::string projectFolder()
+    {
+        const std::string folder = parentFolder(bundleFolder());
         if (access((folder + "/settings.txt").c_str(), F_OK) == 0)
             return folder;
 
+        char path[4096] = "";
+        CFBundleRef bundle = CFBundleGetMainBundle();
         const auto noted = static_cast<CFStringRef>(
             CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("DRA2ProjectFolder")));
         if (noted && CFStringGetFileSystemRepresentation(noted, path, sizeof(path)))
@@ -103,17 +120,25 @@ namespace
         if (_NSGetExecutablePath(self, &size) != 0 || !std::strstr(self, ".app/Contents/MacOS/"))
             return;
 
-        const std::string folder = projectFolder();
-        const std::string game = folder + "/dra2-ps2/game";
+        const std::string bundle = bundleFolder();
+        const std::string resources = bundle + "/Contents/Resources";
+        const bool portable = access((resources + "/game/SLUS_210.67").c_str(), F_OK) == 0;
+        const std::string folder = portable ? parentFolder(bundle) : projectFolder();
+        const std::string game = portable ? resources + "/game" : folder + "/dra2-ps2/game";
+        // Onde ficam ajustes, saves e caches.
+        const std::string data = portable ? folder + "/Digimon Rumble Arena 2 Data" : folder;
+        if (portable)
+            mkdir(data.c_str(), 0755);
         // O primeiro acesso à pasta é o que faz o macOS pedir permissão.
-        DIR *directory = opendir(game.c_str());
+        const std::string &needed = portable ? data : game;
+        DIR *directory = opendir(needed.c_str());
         if (!directory)
-            fail("Cannot open the game folder:\n" + game +
+            fail("Cannot open this folder:\n" + needed +
                  "\n\nWas it moved? If macOS asked for access and you declined, allow it in "
                  "System Settings > Privacy & Security > Files and Folders.");
         closedir(directory);
 
-        std::map<std::string, std::string> settings = readSettings(folder + "/settings.txt");
+        std::map<std::string, std::string> settings = readSettings(data + "/settings.txt");
         const auto use = [&settings](const char *variable, const char *name, const char *otherwise)
         {
             const auto found = settings.find(name);
@@ -127,7 +152,7 @@ namespace
         use("DRA2_FILTER", "filter", "sharp");
         use("DRA2_TEXTURES", "textures", "full");
         // Pacote de texturas HD: "hd_textures = off", ou a pasta ausente, desliga.
-        const std::string pack = folder + "/textures/SLUS-21067/replacements";
+        const std::string pack = (portable ? resources : folder) + "/textures/SLUS-21067/replacements";
         const auto hd = settings.find("hd_textures");
         const bool hdOn = (hd == settings.end() || hd->second != "off") && access(pack.c_str(), F_OK) == 0;
         setenv("DRA2_HD_TEXTURES", hdOn ? pack.c_str() : "off", 0);
@@ -137,19 +162,30 @@ namespace
         std::string disc = std::getenv("DRA2_ISO") ? std::getenv("DRA2_ISO") : settings["disc"];
         if (disc.rfind("~/", 0) == 0)
             disc = std::string(std::getenv("HOME") ? std::getenv("HOME") : "") + disc.substr(1);
+        // Um caminho relativo parte da pasta do settings.txt; o app portátil
+        // usa o disco que vai dentro dele quando não há "disc =".
+        if (!disc.empty() && disc[0] != '/')
+            disc = data + "/" + disc;
+        if (disc.empty() && portable)
+            disc = resources + "/disc.iso";
         if (disc.empty())
             fail("Add a line like this to settings.txt:\n\ndisc = ~/path/to/the game.iso");
         if (!std::ifstream(disc))
             fail("Cannot read the disc image:\n" + disc + "\n\nCheck the \"disc =\" line in settings.txt.");
         setenv("DRA2_ISO", disc.c_str(), 1);
 
-        const std::string cache = folder + "/dra2-ps2/.cache";
+        const std::string cache = data + (portable ? "/cache" : "/dra2-ps2/.cache");
         mkdir(cache.c_str(), 0755);
         mkdir((cache + "/vu-images").c_str(), 0755);
         setenv("DRA2_VU_DUMP_DIR", (cache + "/vu-images").c_str(), 0);
         setenv("DRA2_SHADER_LIST", (cache + "/shaders.txt").c_str(), 0);
         setenv("DRA2_GS_BACKEND", "gpu-present", 0);
-        setenv("GRANITE_VULKAN_LIBRARY", "/opt/homebrew/lib/libvulkan.1.dylib", 0);
+        if (portable)
+            setenv("DRA2_SAVE_DIR", data.c_str(), 0);
+        // O app portátil leva o MoltenVK e dispensa o Homebrew.
+        const std::string vulkan = portable ? bundle + "/Contents/Frameworks/libMoltenVK.dylib"
+                                            : "/opt/homebrew/lib/libvulkan.1.dylib";
+        setenv("GRANITE_VULKAN_LIBRARY", vulkan.c_str(), 0);
 
         const int log = open((cache + "/play.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (log >= 0)
@@ -158,8 +194,9 @@ namespace
             dup2(log, STDERR_FILENO);
             close(log);
         }
-        if (chdir(game.c_str()) != 0)
-            fail("Cannot open the game folder:\n" + game);
+        // No portátil, o que for gravado com caminho relativo cai fora do app.
+        if (chdir(needed.c_str()) != 0)
+            fail("Cannot open this folder:\n" + needed);
 
         std::string elf = game + "/SLUS_210.67";
         char *arguments[] = {self, elf.data(), nullptr};

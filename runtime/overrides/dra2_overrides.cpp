@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iterator>
 #include <optional>
 #include <string_view>
@@ -242,6 +243,21 @@ namespace
         std::fprintf(stderr, "[dra2] cdImage = %s\n", iso);
     }
 
+    // DRA2_SAVE_DIR leva os cartões de memória (mc0 e mc1) da pasta do ELF para
+    // outra: o app portátil não pode gravar dentro de si mesmo.
+    void configureSaveFolder()
+    {
+        const char *folder = std::getenv("DRA2_SAVE_DIR");
+        if (!folder || !*folder)
+        {
+            return;
+        }
+        PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();
+        paths.mcRoot = std::filesystem::path(folder) / "mc0";
+        PS2Runtime::setIoPaths(paths);
+        std::fprintf(stderr, "[dra2] saves = %s\n", folder);
+    }
+
     // Resolve um handler HLE do runtime pelo nome, com a mesma regra do
     // bindAddressHandler do upstream (syscalls primeiro, depois stubs, com aliases).
     std::optional<PS2Runtime::RecompiledFunction> resolveHandler(std::string_view name)
@@ -313,6 +329,7 @@ namespace
         dra2_parallel_gs::installIfRequested(runtime);
 #endif
         configureDiscImage();
+        configureSaveFolder();
 
         size_t bound = 0;
         for (const SdkBinding &b : kSdkBindings)
